@@ -1,0 +1,131 @@
+#!/bin/bash
+# Folio — read the ledger, record a change, or press an ISO.
+set -euo pipefail
+LEDGER=/var/lib/folio/ledger
+RECORD=/usr/local/sbin/folio-record
+
+usage() {
+  cat <<'EOF'
+Folio is the manuscript of this system.
+
+  folio                 list the ledger
+  folio show <n>        print one entry
+  folio log <title>     record a change (body on stdin, or the next argument)
+  folio export [file]   pack the ledger into a tar archive
+  folio iso [--yes]     plan a bootable ISO; --yes presses it
+  folio book            open the ledger and the installer
+  folio desktop         list desks. Xfce comes with the install
+  folio desktop install <name>
+                        set up a desk. Another desk is a pair of files:
+                        /usr/share/folio/desktops/<name>.desk
+                        /usr/lib/folio/desktops/<name>.install
+EOF
+}
+
+cmd=${1:-list}
+shift || true
+
+case "$cmd" in
+  -h|--help|help) usage ;;
+  list)
+    if [ ! -d "$LEDGER" ]; then
+      echo "The ledger is empty."
+      exit 0
+    fi
+    found=0
+    for f in "$LEDGER"/[0-9][0-9][0-9][0-9]-*.md; do
+      [ -f "$f" ] || continue
+      found=1
+      n=$(sed -n 's/^n: //p' "$f" | head -1)
+      t=$(sed -n 's/^time: //p' "$f" | head -1)
+      title=$(sed -n 's/^title: //p' "$f" | head -1)
+      printf '%s  %s  %s\n' "$n" "$t" "$title"
+    done
+    [ "$found" = 1 ] || echo "The ledger is empty."
+    ;;
+  show)
+    n=$(printf '%04d' "${1:?entry number}")
+    match=
+    for f in "$LEDGER"/"$n"-*.md; do
+      [ -f "$f" ] || continue
+      match=$f
+      break
+    done
+    [ -n "$match" ] || { echo "No entry $n" >&2; exit 1; }
+    cat "$match"
+    ;;
+  log)
+    title=${1:?title}
+    shift || true
+    if [ "$#" -gt 0 ]; then
+      body="$*"
+    else
+      body=$(cat)
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+      exec "$RECORD" "$title" "$body"
+    fi
+    exec sudo -n "$RECORD" "$title" "$body"
+    ;;
+  export)
+    out=${1:-/var/lib/folio/folio-ledger.tar}
+    tar -C /var/lib/folio -cf "$out" ledger
+    echo "$out"
+    ;;
+  iso)
+    exec /usr/local/sbin/folio-iso "$@"
+    ;;
+  book|install)
+    exec /usr/local/bin/folio-book "$@"
+    ;;
+  desktop)
+    deskdir=/usr/share/folio/desktops
+    libdir=/usr/lib/folio/desktops
+    sub=${1:-list}
+    shift || true
+    case "$sub" in
+      list|"")
+        found=0
+        if [ -d "$deskdir" ]; then
+          for f in "$deskdir"/*.desk; do
+            [ -f "$f" ] || continue
+            found=1
+            id=$(basename "$f" .desk)
+            name=$(sed -n 's/^name: //p' "$f" | head -1)
+            summary=$(sed -n 's/^summary: //p' "$f" | head -1)
+            state=available
+            [ -f "/usr/share/xsessions/${id}.desktop" ] && state=included
+            if [ -f /etc/folio/desktop ] && [ "$(cat /etc/folio/desktop)" = "$id" ]; then
+              state="in use"
+            fi
+            printf '%-12s %-10s %s\n' "$id" "$state" "${name:-$id}"
+            [ -n "$summary" ] && printf '             %s\n' "$summary"
+          done
+        fi
+        [ "$found" = 1 ] || echo "No desks are listed."
+        echo "Xfce comes with this install. Add another desk as <name>.desk and <name>.install."
+        ;;
+      install)
+        id=${1:?desk name}
+        case "$id" in
+          *[!a-z0-9_-]*) echo "Refused desk name: $id" >&2; exit 1 ;;
+        esac
+        script=$libdir/$id.install
+        [ -f "$deskdir/$id.desk" ] || { echo "No desk named $id" >&2; exit 1; }
+        [ -x "$script" ] || { echo "No installer for $id" >&2; exit 1; }
+        if [ "$(id -u)" -ne 0 ]; then
+          exec sudo "$script"
+        fi
+        exec "$script"
+        ;;
+      *)
+        usage >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *)
+    usage >&2
+    exit 1
+    ;;
+esac

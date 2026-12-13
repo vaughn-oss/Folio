@@ -1,0 +1,304 @@
+#!/bin/bash
+# Press this manuscript onto another disk. Refuses the running disk.
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+yes=0
+dev=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes) yes=1; shift ;;
+    -h|--help)
+      echo "usage: folio-press --yes /dev/sdX"
+      echo "Erases that disk and formats it: boot area, swap, and the system."
+      echo "Refuses the disk Folio is running from."
+      exit 0
+      ;;
+    *) dev=$1; shift ;;
+  esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "folio-press must be root" >&2
+  exit 1
+fi
+if [ "$yes" != 1 ] || [ -z "$dev" ]; then
+  echo "usage: folio-press --yes /dev/sdX" >&2
+  echo "Refuses the disk Folio is running from." >&2
+  exit 1
+fi
+
+case "$dev" in
+  /dev/*) ;;
+  *) echo "Not a disk: $dev" >&2; exit 1 ;;
+esac
+base=${dev#/dev/}
+case "$base" in
+  *[!A-Za-z0-9_-]*) echo "Refused name: $dev" >&2; exit 1 ;;
+esac
+[ -b "$dev" ] || { echo "Not a disk: $dev" >&2; exit 1; }
+
+root_disk() {
+  python3 - << 'PY'
+import os
+maj = None
+with open("/proc/self/mountinfo") as f:
+    for line in f:
+        parts = line.split()
+        if len(parts) > 4 and parts[4] == "/":
+            maj = parts[2]
+            break
+if not maj:
+    raise SystemExit(0)
+target = os.readlink("/sys/dev/block/" + maj)
+mark = "/block/"
+i = target.find(mark)
+if i < 0:
+    raise SystemExit(0)
+rest = target[i + len(mark):]
+print(rest.split("/", 1)[0])
+PY
+}
+
+running=$(root_disk || true)
+if [ -z "$running" ] || [ "$running" = "$base" ]; then
+  echo "Refused: $dev is this manuscript, or the running disk could not be named." >&2
+  exit 1
+fi
+
+if findmnt -n "$dev" >/dev/null 2>&1; then
+  echo "Refused: $dev is mounted" >&2
+  exit 1
+fi
+for p in "${dev}"[0-9]* "${dev}"p[0-9]*; do
+  [ -e "$p" ] || continue
+  if findmnt -n "$p" >/dev/null 2>&1; then
+    echo "Refused: $p is mounted" >&2
+    exit 1
+  fi
+done
+
+for tool in sfdisk mkfs.ext4 mkswap blkid tar grub-install blockdev python3; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
+done
+
+format_esp() {
+  local dev=$1 bytes
+  if command -v mkfs.vfat >/dev/null 2>&1; then
+    mkfs.vfat -F 32 -n FOLIOEFI "$dev"
+    return
+  fi
+  echo "Writing the boot filesystem"
+  bytes=$(blockdev --getsize64 "$dev")
+  python3 - "$dev" "$bytes" << 'PY'
+import os, struct, sys
+path, size = sys.argv[1], int(sys.argv[2])
+ss = 512
+total = size // ss
+spc = 8
+reserved = 32
+nfats = 2
+spf = 1
+clusters = 0
+for _ in range(8):
+    usable = total - reserved - nfats * spf
+    usable -= usable % spc
+    clusters = usable // spc
+    need = ((clusters + 2) * 4 + ss - 1) // ss
+    if need <= spf and clusters >= 65525:
+        break
+    spf = max(need, spf + 1)
+else:
+    raise SystemExit("the boot area is too small to format")
+tot = reserved + nfats * spf + clusters * spc
+if tot > total or clusters < 65525:
+    raise SystemExit("the boot area is too small to format")
+boot = bytearray(ss)
+def w16(o, v):
+    struct.pack_into("<H", boot, o, v)
+def w32(o, v):
+    struct.pack_into("<I", boot, o, v)
+boot[0:3] = b"\xeb\x58\x90"
+boot[3:11] = b"mkfs.fat"
+w16(11, ss)
+boot[13] = spc
+w16(14, reserved)
+boot[16] = nfats
+boot[21] = 0xF8
+w16(24, 63)
+w16(26, 32)
+w32(32, tot)
+w32(36, spf)
+w32(44, 2)
+w16(48, 1)
+w16(50, 6)
+boot[64] = 0x80
+boot[66] = 0x29
+w32(67, 0xF0100032)
+boot[71:82] = b"FOLIOEFI   "
+boot[82:90] = b"FAT32   "
+boot[510:512] = b"\x55\xaa"
+info = bytearray(ss)
+struct.pack_into("<I", info, 0, 0x41615252)
+struct.pack_into("<I", info, 484, 0x61417272)
+struct.pack_into("<I", info, 488, clusters - 1)
+struct.pack_into("<I", info, 492, 3)
+struct.pack_into("<I", info, 508, 0xAA550000)
+fat = bytearray(spf * ss)
+struct.pack_into("<I", fat, 0, 0x0FFFFFF8)
+struct.pack_into("<I", fat, 4, 0x0FFFFFFF)
+struct.pack_into("<I", fat, 8, 0x0FFFFFF8)
+root = bytearray(spc * ss)
+root[0:11] = b"FOLIOEFI   "
+root[11] = 0x08
+fd = os.open(path, os.O_RDWR)
+def pw(off, data):
+    os.pwrite(fd, data, off)
+pw(0, boot)
+pw(ss, info)
+pw(6 * ss, boot)
+pw(7 * ss, info)
+fat_off = reserved * ss
+pw(fat_off, fat)
+pw(fat_off + spf * ss, fat)
+pw((reserved + nfats * spf) * ss, root)
+os.close(fd)
+print("boot filesystem", clusters, "clusters")
+PY
+}
+
+used=$(df -B1 --output=used / | awk 'NR==2 { print $1 }')
+disk_bytes=$(blockdev --getsize64 "$dev")
+need=$((used + 3 * 1024 * 1024 * 1024))
+if [ "$disk_bytes" -lt "$need" ]; then
+  echo "Refused: $dev is smaller than this manuscript." >&2
+  exit 1
+fi
+
+mnt=/var/lib/folio/press-mnt
+cleanup() {
+  if grep -q " $mnt/boot/efi " /proc/mounts 2>/dev/null; then
+    umount "$mnt/boot/efi" || umount -l "$mnt/boot/efi" || true
+  fi
+  if grep -q " $mnt " /proc/mounts 2>/dev/null; then
+    umount "$mnt" || umount -l "$mnt" || true
+  fi
+  return 0
+}
+trap 'echo "Press failed. $dev may be partly written." >&2; cleanup' ERR
+cleanup || true
+install -d -m 755 "$mnt"
+
+echo "Formatting $dev"
+echo "Boot area, swap, and the system."
+printf 'label: gpt\n,512MiB,U\n,2GiB,S\n,,L\n' | sfdisk --force "$dev"
+blockdev --rereadpt "$dev" || true
+sleep 2
+
+if [[ "$base" == nvme* || "$base" == mmcblk* ]]; then
+  esp="${dev}p1"; swap="${dev}p2"; rootp="${dev}p3"
+else
+  esp="${dev}1"; swap="${dev}2"; rootp="${dev}3"
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ -b "$rootp" ] && break
+  sleep 1
+done
+[ -b "$esp" ] && [ -b "$swap" ] && [ -b "$rootp" ] || {
+  echo "Partitions did not appear on $dev" >&2
+  exit 1
+}
+
+format_esp "$esp"
+mkswap -L FOLIOSWAP "$swap"
+mkfs.ext4 -F -L FOLIO "$rootp"
+mount "$rootp" "$mnt"
+
+set +e
+tar -C / -cf - \
+  --one-file-system \
+  --exclude=./var/lib/folio/press-mnt \
+  --exclude=./var/lib/folio/press-mnt/* \
+  --exclude=./var/lib/folio/work \
+  --exclude=./var/lib/folio/work/* \
+  --exclude=./var/lib/folio/folio.img \
+  --exclude=./var/lib/folio/folio.iso \
+  --exclude=./var/lib/folio/initrd.img \
+  --exclude=./tmp \
+  --exclude=./tmp/* \
+  --exclude=./var/tmp \
+  --exclude=./var/tmp/* \
+  --exclude=./var/cache \
+  --exclude=./var/cache/* \
+  --exclude=./arch/var/cache \
+  --exclude=./arch/var/cache/* \
+  --exclude=./arch/proc \
+  --exclude=./arch/proc/* \
+  --exclude=./arch/sys \
+  --exclude=./arch/sys/* \
+  --exclude=./arch/dev \
+  --exclude=./arch/dev/* \
+  --exclude=./arch/run \
+  --exclude=./arch/run/* \
+  --exclude=./home/vaan/.cache \
+  --exclude=./home/vaan/.cache/* \
+  . | tar -C "$mnt" -xpf -
+tar_rc=$?
+set -e
+if [ "$tar_rc" -gt 1 ]; then
+  echo "The manuscript could not be copied (tar $tar_rc)." >&2
+  exit 1
+fi
+
+mkdir -p "$mnt"/{dev,proc,sys,run,tmp,boot/efi,mnt}
+chmod 1777 "$mnt/tmp"
+mount "$esp" "$mnt/boot/efi"
+
+ruuid=$(blkid -s UUID -o value "$rootp")
+euuid=$(blkid -s UUID -o value "$esp")
+suuid=$(blkid -s UUID -o value "$swap")
+rpart=$(blkid -s PARTUUID -o value "$rootp")
+cat > "$mnt/etc/fstab" << EOF
+UUID=$ruuid  /          ext4  defaults  1 1
+UUID=$euuid  /boot/efi  vfat  defaults  0 2
+UUID=$suuid  swap       swap  pri=1     0 0
+EOF
+
+kfile=$(ls "$mnt"/boot/vmlinuz-* | head -1)
+krel=/${kfile#"$mnt"/}
+install -d "$mnt/boot/grub"
+cat > "$mnt/boot/grub/grub.cfg" << EOF
+set timeout=5
+set default=0
+insmod part_gpt
+insmod ext2
+search --fs-uuid --set=root $ruuid
+menuentry "Folio" {
+  linux $krel root=PARTUUID=$rpart console=tty0
+}
+EOF
+
+grub-install --target=x86_64-efi \
+  --efi-directory="$mnt/boot/efi" \
+  --boot-directory="$mnt/boot" \
+  --bootloader-id=Folio \
+  --removable \
+  --no-nvram
+
+if [ -x "$mnt/usr/lib/folio/desktops/xfce.install" ]; then
+  echo "Including Xfce"
+  chroot "$mnt" /usr/lib/folio/desktops/xfce.install
+fi
+
+if [ -x "$mnt/usr/local/sbin/folio-record" ]; then
+  chroot "$mnt" /usr/local/sbin/folio-record \
+    "This disk was pressed" \
+    "Pressed from the manuscript onto $dev. This copy keeps the account. It is not the public edition."
+fi
+
+sync
+cleanup
+trap - ERR
+/usr/local/sbin/folio-record "Pressed onto $dev" \
+  "A private copy was pressed onto $dev. This copy keeps the account and the sources tree. It is not the public edition."
+echo "PRESSED $dev"

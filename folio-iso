@@ -1,0 +1,696 @@
+#!/bin/bash
+# Press a bootable UEFI edition of this manuscript.
+# With no arguments, or with --check, only report. --yes presses.
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+yes=0
+initrd_only=0
+out=/var/lib/folio/folio.iso
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes) yes=1; shift ;;
+    --check) shift ;;
+    --initrd) initrd_only=1; shift ;;
+    -h|--help)
+      cat << 'EOF'
+usage: folio-iso [--check] [--initrd] [--yes] [file.iso]
+  default   report whether an edition can be pressed
+  --initrd  build only the boot ramdisk
+  --yes     press a bootable ISO
+The public edition leaves out /sources and this machine's password.
+EOF
+      exit 0
+      ;;
+    *) out=$1; shift ;;
+  esac
+done
+
+cfg=/boot/config-lfs-13.1
+kopt() {
+  local key=$1 line
+  line=$(grep -E "^CONFIG_${key}=|^# CONFIG_${key} is not set" "$cfg" 2>/dev/null | head -1 || true)
+  case "$line" in
+    "CONFIG_${key}=y") echo y ;;
+    "CONFIG_${key}=m") echo m ;;
+    *) echo n ;;
+  esac
+}
+
+human() {
+  awk -v b="${1:-0}" 'BEGIN {
+    split("B K M G T", u, " ")
+    i = 1
+    if (b == "") b = 0
+    while (b >= 1024 && i < 5) { b /= 1024; i++ }
+    printf "%.1f%s", b, u[i]
+  }'
+}
+
+bytes_of() {
+  if [ -d "$1" ]; then
+    du -sx -B1 "$1" 2>/dev/null | awk '{ print $1 }' || true
+  fi
+}
+
+loop=$(kopt BLK_DEV_LOOP)
+iso9660=$(kopt ISO9660_FS)
+overlay=$(kopt OVERLAY_FS)
+used=$(df -B1 --output=used / | awk 'NR==2 { print $1 }')
+free=$(df -B1 --output=avail / | awk 'NR==2 { print $1 }')
+sources=$(bytes_of /sources)
+cache_a=$(bytes_of /var/cache)
+cache_b=$(bytes_of /arch/var/cache)
+sources=${sources:-0}
+cache_a=${cache_a:-0}
+cache_b=${cache_b:-0}
+payload=$((used - sources - cache_a - cache_b))
+if [ "$payload" -lt 0 ]; then payload=$used; fi
+need=$((payload * 2 + 4 * 1024 * 1024 * 1024))
+
+xo="missing"
+if command -v xorriso >/dev/null 2>&1 || [ -x /arch/usr/bin/xorriso ]; then
+  xo="present"
+elif [ -x /usr/local/sbin/arch-pacman ]; then
+  xo="sealed volume"
+fi
+grub="missing"
+if { [ -x /usr/bin/grub-mkimage ] || [ -x /usr/sbin/grub-mkimage ]; } && [ -d /usr/lib/grub/x86_64-efi ]; then
+  grub="present"
+elif [ -x /arch/usr/bin/grub-mkimage ] && [ -d /arch/usr/lib/grub/x86_64-efi ]; then
+  grub="present"
+elif [ -x /usr/local/sbin/arch-pacman ]; then
+  grub="sealed volume"
+fi
+
+ready=1
+why=""
+[ "$loop" = y ] || { ready=0; why="The kernel has no loop device."; }
+if [ "$iso9660" = n ] && [ ! -f /sources/linux-7.1.8/Makefile ]; then
+  ready=0
+  why="The kernel cannot read a disc, and the kernel tree is not here to build that."
+fi
+[ "$xo" = missing ] && { ready=0; why="xorriso is not available."; }
+[ "$grub" = missing ] && { ready=0; why="GRUB for UEFI is not available."; }
+command -v python3 >/dev/null || { ready=0; why="python3 is missing."; }
+command -v mkfs.ext4 >/dev/null || { ready=0; why="mkfs.ext4 is missing."; }
+if [ "$free" -lt "$need" ]; then
+  ready=0
+  why="Not enough free space to press the edition."
+fi
+
+echo "Folio edition"
+echo "  loop: $loop"
+echo "  iso9660: $iso9660"
+echo "  overlay: $overlay"
+echo "  xorriso: $xo"
+echo "  grub efi: $grub"
+echo "  manuscript: $(human "$payload")"
+echo "  left out: /sources $(human "$sources")"
+echo "  disc needs about: $(human "$need")"
+echo "  free: $(human "$free")"
+if [ "$ready" = 1 ]; then
+  echo "  ready: yes"
+else
+  echo "  ready: no"
+  echo "  $why"
+fi
+echo "The public edition does not copy this machine's password."
+echo "The disc signs in by itself. The published password is folio."
+
+if [ "$initrd_only" != 1 ] && [ "$yes" != 1 ]; then
+  [ "$ready" = 1 ]
+  exit
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "folio-iso --yes must be root" >&2
+  exit 1
+fi
+
+work=/var/lib/folio/work
+ird=$work/initroot
+initrd=/var/lib/folio/initrd.img
+modstage=$work/modules
+mnt=$work/mnt
+
+umount_work() {
+  if grep -q " $mnt " /proc/mounts 2>/dev/null; then
+    umount "$mnt" || umount -l "$mnt" || true
+  fi
+  if grep -q " $work/efi " /proc/mounts 2>/dev/null; then
+    umount "$work/efi" || umount -l "$work/efi" || true
+  fi
+  return 0
+}
+
+copy_one() {
+  local src=$1 destroot=$2
+  [ -e "$src" ] || [ -L "$src" ] || return 0
+  mkdir -p "$destroot$(dirname "$src")"
+  if [ -L "$src" ]; then
+    cp -a "$src" "$destroot$src"
+    local real
+    real=$(readlink -f "$src" || true)
+    if [ -n "$real" ] && [ "$real" != "$src" ] && [ -e "$real" ]; then
+      mkdir -p "$destroot$(dirname "$real")"
+      cp -a "$real" "$destroot$real"
+    fi
+  else
+    cp -a "$src" "$destroot$src"
+  fi
+}
+
+copy_bin() {
+  local bin=$1 lib
+  [ -e "$bin" ] || { echo "missing $bin" >&2; return 1; }
+  copy_one "$bin" "$ird"
+  while read -r lib; do
+    [ -n "$lib" ] || continue
+    copy_one "$lib" "$ird"
+  done < <(ldd "$bin" 2>/dev/null | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^\//) { print $i; break } }')
+}
+
+build_initrd() {
+  rm -rf "$ird"
+  mkdir -p "$ird"/{bin,sbin,proc,sys,dev,mnt,tmp,modules,newroot,usr/bin,usr/sbin}
+  local bin
+  for bin in /bin/bash /usr/bin/mount /usr/bin/umount /usr/sbin/switch_root \
+             /usr/bin/mkdir /usr/bin/sleep /usr/bin/cat /usr/bin/mknod /usr/bin/grep; do
+    [ -e "$bin" ] || bin=$(command -v "$(basename "$bin")" || true)
+    [ -n "$bin" ] && [ -e "$bin" ] || { echo "missing tool for the ramdisk" >&2; return 1; }
+    copy_bin "$bin"
+  done
+  if command -v insmod >/dev/null 2>&1; then
+    copy_bin "$(command -v insmod)"
+  fi
+  mkdir -p "$ird/etc"
+  [ -f /etc/ld.so.cache ] && cp -a /etc/ld.so.cache "$ird/etc/"
+  [ -f /etc/ld.so.conf ] && cp -a /etc/ld.so.conf "$ird/etc/"
+  if [ -d /etc/ld.so.conf.d ]; then
+    mkdir -p "$ird/etc/ld.so.conf.d"
+    cp -a /etc/ld.so.conf.d/. "$ird/etc/ld.so.conf.d/" || true
+  fi
+  if [ -d "$modstage" ]; then
+    cp -a "$modstage"/. "$ird/modules/" 2>/dev/null || true
+  fi
+  cat > "$ird/init" << 'INIT'
+#!/bin/bash
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+say() { printf 'Folio: %s\n' "$*" > /dev/console; }
+mkdir -p /proc /sys /dev /mnt/cd /mnt/lower /mnt/upper /newroot
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev || {
+  [ -b /dev/loop0 ] || mknod /dev/loop0 b 7 0
+  [ -b /dev/sr0 ] || mknod /dev/sr0 b 11 0
+  [ -c /dev/console ] || mknod /dev/console c 5 1
+  [ -c /dev/null ] || mknod /dev/null c 1 3
+}
+say "opening the edition"
+for name in cdrom isofs iso9660 overlay; do
+  [ -f "/modules/${name}.ko" ] || continue
+  insmod "/modules/${name}.ko" || say "module ${name} did not load"
+done
+found=0
+for try in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  for dev in /dev/sr0 /dev/sr1 /dev/sda /dev/sdb /dev/sdc /dev/vda /dev/vdb /dev/nvme0n1; do
+    [ -b "$dev" ] || continue
+    mkdir -p /mnt/probe
+    if mount -t iso9660 -o ro "$dev" /mnt/probe 2>/dev/null; then
+      if [ -f /mnt/probe/folio.img ]; then
+        mkdir -p /mnt/cd
+        mount --move /mnt/probe /mnt/cd
+        found=1
+        break
+      fi
+      umount /mnt/probe || true
+    fi
+  done
+  [ "$found" = 1 ] && break
+  sleep 1
+done
+if [ "$found" != 1 ]; then
+  say "the edition disc was not found"
+  exec /bin/bash
+fi
+if ! mount -o loop,ro /mnt/cd/folio.img /mnt/lower; then
+  say "the manuscript image did not open"
+  exec /bin/bash
+fi
+if mount -t tmpfs tmpfs /mnt/upper && mkdir -p /mnt/upper/u /mnt/upper/w && mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/upper/u,workdir=/mnt/upper/w /newroot; then
+  say "the edition is open"
+else
+  say "writing in memory; the disc stays unchanged"
+  umount /mnt/upper 2>/dev/null || true
+  mount --bind /mnt/lower /newroot
+  for d in run tmp var/tmp var/log var/cache home; do
+    mkdir -p "/newroot/$d"
+    mount -t tmpfs tmpfs "/newroot/$d" || true
+  done
+fi
+mkdir -p /newroot/.folio/cd /newroot/.folio/lower /newroot/.folio/upper
+mount --move /mnt/cd /newroot/.folio/cd || say "could not keep the disc"
+mount --move /mnt/lower /newroot/.folio/lower || say "could not keep the image"
+if grep -q " /mnt/upper " /proc/mounts; then
+  mount --move /mnt/upper /newroot/.folio/upper || true
+fi
+exec switch_root /newroot /usr/lib/systemd/systemd
+INIT
+  chmod 755 "$ird/init"
+  python3 - "$ird" "$initrd" << 'PY'
+import gzip, os, stat, sys
+root, dest = sys.argv[1], sys.argv[2]
+ino = 1
+
+def pad(n):
+    return (4 - (n % 4)) % 4
+
+def emit(out, name, mode, data):
+    global ino
+    name_b = name.encode() + b"\0"
+    fields = [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0]
+    ino += 1
+    header = ("070701" + "".join("%08X" % (f & 0xffffffff) for f in fields)).encode()
+    if len(header) != 110:
+        raise SystemExit("bad cpio header")
+    out.write(header)
+    out.write(name_b)
+    out.write(b"\0" * pad(len(header) + len(name_b)))
+    if data:
+        out.write(data)
+        out.write(b"\0" * pad(len(data)))
+
+def one(out, full, name):
+    st = os.lstat(full)
+    if stat.S_ISLNK(st.st_mode):
+        emit(out, name, 0o120777, os.readlink(full).encode())
+    elif stat.S_ISDIR(st.st_mode):
+        emit(out, name, 0o040755, b"")
+    elif stat.S_ISREG(st.st_mode):
+        mode = 0o100755 if (st.st_mode & 0o111) else 0o100644
+        with open(full, "rb") as f:
+            emit(out, name, mode, f.read())
+
+buf = bytearray()
+import io
+raw = io.BytesIO()
+one(raw, root, ".")
+for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    rel = os.path.relpath(dirpath, root)
+    for dn in list(dirnames):
+        full = os.path.join(dirpath, dn)
+        if os.path.islink(full):
+            name = dn if rel == "." else rel + "/" + dn
+            one(raw, full, name)
+            dirnames.remove(dn)
+    if rel != ".":
+        one(raw, dirpath, rel)
+    for fn in filenames:
+        full = os.path.join(dirpath, fn)
+        name = fn if rel == "." else rel + "/" + fn
+        one(raw, full, name)
+name = "TRAILER!!!"
+name_b = name.encode() + b"\0"
+fields = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(name_b), 0]
+header = ("070701" + "".join("%08X" % f for f in fields)).encode()
+raw.write(header)
+raw.write(name_b)
+raw.write(b"\0" * pad(len(header) + len(name_b)))
+data = raw.getvalue()
+data += b"\0" * ((512 - (len(data) % 512)) % 512)
+with gzip.open(dest, "wb", compresslevel=9) as gz:
+    gz.write(data)
+print("INITRD_BYTES", os.path.getsize(dest))
+PY
+  echo INITRD_OK
+}
+
+if [ "$initrd_only" = 1 ]; then
+  umount_work
+  install -d -m 755 "$work"
+  build_initrd
+  exit 0
+fi
+
+[ "$ready" = 1 ] || { echo "Not ready to press." >&2; exit 2; }
+openssl passwd -6 folio >/dev/null
+
+arch_exec() {
+  local ld=/arch/usr/lib/ld-linux-x86-64.so.2
+  [ -x "$ld" ] || ld=/arch/lib/ld-linux-x86-64.so.2
+  [ -x "$ld" ] || { echo "The sealed volume has no loader" >&2; return 1; }
+  "$ld" --library-path /arch/usr/lib:/arch/lib "$@"
+}
+
+if ! command -v xorriso >/dev/null 2>&1 && [ ! -x /arch/usr/bin/xorriso ]; then
+  echo "Taking xorriso from the sealed volume"
+  /usr/local/sbin/arch-pacman -S --noconfirm xorriso
+fi
+if { [ ! -x /usr/bin/grub-mkimage ] && [ ! -x /usr/sbin/grub-mkimage ]; } || [ ! -d /usr/lib/grub/x86_64-efi ]; then
+  if [ ! -x /arch/usr/bin/grub-mkimage ]; then
+    echo "Taking GRUB from the sealed volume"
+    /usr/local/sbin/arch-pacman -S --noconfirm grub
+  fi
+fi
+
+run_xorriso() {
+  if command -v xorriso >/dev/null 2>&1; then
+    xorriso "$@"
+  else
+    arch_exec /arch/usr/bin/xorriso "$@"
+  fi
+}
+run_grub_mkimage() {
+  if [ -x /usr/bin/grub-mkimage ]; then
+    /usr/bin/grub-mkimage "$@"
+  elif [ -x /usr/sbin/grub-mkimage ] && [ -d /usr/lib/grub/x86_64-efi ]; then
+    /usr/sbin/grub-mkimage "$@"
+  else
+    arch_exec /arch/usr/bin/grub-mkimage "$@"
+  fi
+}
+
+take_module() {
+  local key=$1 name=$2
+  local state ko
+  state=$(kopt "$key")
+  mkdir -p "$modstage"
+  if [ "$state" = y ]; then
+    return 0
+  fi
+  if [ "$state" = m ]; then
+    ko=$(find "/lib/modules/$(uname -r)" -name "${name}.ko" -o -name "${name}.ko.xz" -o -name "${name}.ko.gz" 2>/dev/null | head -1 || true)
+    if [ -n "$ko" ]; then
+      case "$ko" in
+        *.xz) unxz -c "$ko" > "$modstage/${name}.ko" ;;
+        *.gz) gzip -dc "$ko" > "$modstage/${name}.ko" ;;
+        *) cp -a "$ko" "$modstage/${name}.ko" ;;
+      esac
+      return 0
+    fi
+  fi
+  local kdir=/sources/linux-7.1.8 odir=$work/kbuild
+  [ -f "$kdir/Makefile" ] || { echo "Cannot build $name" >&2; return 1; }
+  mkdir -p "$odir"
+  if [ ! -f "$odir/.config" ]; then
+    cp "$cfg" "$odir/.config"
+  fi
+  if grep -q "^# CONFIG_${key} is not set" "$odir/.config"; then
+    sed -i "s/^# CONFIG_${key} is not set/CONFIG_${key}=m/" "$odir/.config"
+  elif ! grep -q "^CONFIG_${key}=" "$odir/.config"; then
+    echo "CONFIG_${key}=m" >> "$odir/.config"
+  fi
+  make -C "$kdir" O="$odir" olddefconfig
+  make -C "$kdir" O="$odir" modules_prepare
+  local sub
+  case "$name" in
+    iso9660) sub=fs/isofs ;;
+    overlay) sub=fs/overlayfs ;;
+    *) sub=fs/"$name" ;;
+  esac
+  make -C "$kdir" O="$odir" M="$kdir/$sub" modules
+  ko=$(find "$odir/$sub" "$kdir/$sub" -name "${name}.ko" 2>/dev/null | head -1 || true)
+  [ -n "$ko" ] || { echo "Did not build ${name}.ko" >&2; return 1; }
+  cp -a "$ko" "$modstage/${name}.ko"
+}
+
+finished=0
+fail() {
+  umount_work
+  if [ "$finished" != 1 ]; then
+    rm -f "$out" "$work/iso/folio.img"
+  fi
+  echo "The edition was not pressed." >&2
+}
+trap fail ERR
+
+umount_work
+rm -rf "$work"
+install -d -m 755 "$work/iso/boot/grub" "$modstage" "$mnt"
+if [ "$iso9660" != y ]; then
+  take_module ISO9660_FS iso9660
+fi
+if [ "$overlay" != y ]; then
+  take_module OVERLAY_FS overlay || echo "The edition will boot without an overlay."
+fi
+build_initrd
+cp -a "$initrd" "$work/iso/boot/initrd.img"
+kfile=$(ls /boot/vmlinuz-* | head -1)
+cp -a "$kfile" "$work/iso/boot/vmlinuz"
+cat > "$work/iso/boot/grub/grub.cfg" << 'EOF'
+set timeout=8
+set default=0
+menuentry "Folio" {
+  linux /boot/vmlinuz console=tty0
+  initrd /boot/initrd.img
+}
+EOF
+cp -a /usr/share/folio/COLOPHON "$work/iso/FOLIO.txt"
+cat >> "$work/iso/FOLIO.txt" << 'EOF'
+
+This disc is the public edition.
+Sign-in is automatic. The published password is folio.
+Left out: /sources, package caches, and the password of the machine that pressed it.
+EOF
+
+img=$work/iso/folio.img
+img_bytes=$((payload + payload / 5 + 512 * 1024 * 1024))
+truncate -s "$img_bytes" "$img"
+mkfs.ext4 -F -L FOLIO "$img"
+mount -o loop "$img" "$mnt"
+set +e
+tar -C / -cf - \
+  --one-file-system \
+  --exclude=./sources \
+  --exclude=./sources/* \
+  --exclude=./tmp \
+  --exclude=./tmp/* \
+  --exclude=./var/tmp \
+  --exclude=./var/tmp/* \
+  --exclude=./var/cache \
+  --exclude=./var/cache/* \
+  --exclude=./arch/var/cache \
+  --exclude=./arch/var/cache/* \
+  --exclude=./arch/proc \
+  --exclude=./arch/proc/* \
+  --exclude=./arch/sys \
+  --exclude=./arch/sys/* \
+  --exclude=./arch/dev \
+  --exclude=./arch/dev/* \
+  --exclude=./arch/run \
+  --exclude=./arch/run/* \
+  --exclude=./var/lib/folio/work \
+  --exclude=./var/lib/folio/work/* \
+  --exclude=./var/lib/folio/folio.iso \
+  --exclude=./var/lib/folio/folio.img \
+  --exclude=./var/lib/folio/initrd.img \
+  --exclude=./home/vaan/.cache \
+  --exclude=./home/vaan/.cache/* \
+  --exclude=./home/vaan/.bash_history \
+  --exclude=./home/vaan/.Xauthority \
+  . | tar -C "$mnt" -xpf -
+tar_rc=$?
+set -e
+if [ "$tar_rc" -gt 1 ]; then
+  echo "The manuscript could not be copied (tar $tar_rc)." >&2
+  exit 1
+fi
+mkdir -p "$mnt"/{dev,proc,sys,run,tmp,mnt,sources}
+chmod 1777 "$mnt/tmp"
+hash=$(openssl passwd -6 folio)
+python3 - "$mnt" "$hash" << 'PY'
+import sys
+from pathlib import Path
+mnt, h = sys.argv[1], sys.argv[2]
+if mnt.rstrip("/") in ("", "/"):
+    raise SystemExit("refusing to scrub the running system")
+shadow = Path(mnt) / "etc/shadow"
+lines = []
+for line in shadow.read_text().splitlines():
+    p = line.split(":")
+    if len(p) >= 2 and p[0] == "vaan":
+        p[1] = h
+    elif len(p) >= 2 and p[0] == "root":
+        p[1] = "*"
+    lines.append(":".join(p))
+shadow.write_text("\n".join(lines) + "\n")
+shadow.chmod(0o600)
+conf = Path(mnt) / "etc/lightdm/lightdm.conf"
+text = conf.read_text() if conf.exists() else "[Seat:*]\n"
+out, seen = [], {"user": False, "timeout": False, "session": False}
+for line in text.splitlines():
+    if line.startswith("autologin-user="):
+        out.append("autologin-user=vaan"); seen["user"] = True
+    elif line.startswith("autologin-user-timeout="):
+        out.append("autologin-user-timeout=0"); seen["timeout"] = True
+    elif line.startswith("autologin-session="):
+        out.append("autologin-session=xfce"); seen["session"] = True
+    else:
+        out.append(line)
+blob = "\n".join(out)
+if "[Seat:*]" not in blob and "[SeatDefaults]" not in blob:
+    out.append("[Seat:*]")
+if not seen["user"]:
+    out.append("autologin-user=vaan")
+if not seen["timeout"]:
+    out.append("autologin-user-timeout=0")
+if not seen["session"]:
+    out.append("autologin-session=xfce")
+conf.parent.mkdir(parents=True, exist_ok=True)
+conf.write_text("\n".join(out) + "\n")
+mid = Path(mnt) / "etc/machine-id"
+mid.write_text("")
+for key in Path(mnt, "etc/ssh").glob("ssh_host_*") if Path(mnt, "etc/ssh").exists() else []:
+    key.unlink()
+Path(mnt, "etc/folio-edition.txt").write_text(
+    "Folio 13.1 manuscript edition\n\n"
+    "This disc is a pressed copy. It is not the machine it was pressed from.\n"
+    "Sign-in is automatic for vaan. The published password is folio.\n"
+    "The password of the machine that pressed this disc was not copied.\n"
+    "Left out: /sources, package caches, and the press files.\n"
+)
+PY
+umount "$mnt"
+sync
+
+gdir=/usr/lib/grub/x86_64-efi
+[ -d "$gdir" ] || gdir=/arch/usr/lib/grub/x86_64-efi
+run_grub_mkimage -O x86_64-efi -d "$gdir" -o "$work/BOOTX64.EFI" -p /boot/grub \
+  part_gpt part_msdos fat iso9660 normal configfile linux \
+  search search_label search_fs_file all_video gfxterm echo reboot
+efi=$work/iso/boot/efi.img
+echo "Writing the EFI system partition"
+python3 - "$efi" "$work/BOOTX64.EFI" << 'PY'
+import struct, sys
+from pathlib import Path
+out_path, src = sys.argv[1], sys.argv[2]
+payload = Path(src).read_bytes()
+ss = 512
+total = 16 * 1024 * 1024 // ss
+spc = 4
+reserved = 1
+nfats = 2
+root_ents = 512
+root_secs = root_ents * 32 // ss
+spf = 1
+clusters = 0
+for _ in range(8):
+    data_secs = total - reserved - root_secs - nfats * spf
+    clusters = data_secs // spc
+    need = ((clusters + 2) * 2 + ss - 1) // ss
+    if need <= spf and clusters >= 4085:
+        break
+    spf = max(need, spf + 1)
+else:
+    raise SystemExit("fat geometry")
+data_secs = total - reserved - root_secs - nfats * spf
+clusters = data_secs // spc
+if clusters < 4085:
+    raise SystemExit("not fat16")
+clus_bytes = spc * ss
+nfile = (len(payload) + clus_bytes - 1) // clus_bytes or 1
+if nfile + 2 > clusters:
+    raise SystemExit("efi binary does not fit")
+blob = bytearray(total * ss)
+def w16(o, v):
+    struct.pack_into("<H", blob, o, v)
+def w32(o, v):
+    struct.pack_into("<I", blob, o, v)
+blob[0:3] = b"\xeb\x3c\x90"
+blob[3:11] = b"MSDOS5.0"
+w16(11, ss)
+blob[13] = spc
+w16(14, reserved)
+blob[16] = nfats
+w16(17, root_ents)
+w16(19, total if total < 65536 else 0)
+blob[21] = 0xF8
+w16(22, spf)
+w16(24, 32)
+w16(26, 64)
+w32(32, 0 if total < 65536 else total)
+blob[36] = 0x80
+blob[38] = 0x29
+w32(39, 0xF0100E01)
+blob[43:54] = b"FOLIOEFI   "
+blob[54:62] = b"FAT16   "
+blob[510:512] = b"\x55\xaa"
+fat = bytearray(spf * ss)
+def fset(i, v):
+    struct.pack_into("<H", fat, i * 2, v & 0xFFFF)
+fset(0, 0xFFF8)
+fset(1, 0xFFFF)
+fset(2, 0xFFFF)
+fset(3, 0xFFFF)
+for i in range(nfile):
+    c = 4 + i
+    fset(c, 0xFFFF if i == nfile - 1 else c + 1)
+fat_off = reserved * ss
+blob[fat_off:fat_off + len(fat)] = fat
+blob[fat_off + len(fat):fat_off + 2 * len(fat)] = fat
+def ent(name, ext, attr, cluster, size):
+    e = bytearray(32)
+    if attr == 0x08:
+        e[0:11] = b"FOLIOEFI   "
+    else:
+        e[0:8] = name.encode().ljust(8, b" ")[:8]
+        e[8:11] = ext.encode().ljust(3, b" ")[:3]
+    e[11] = attr
+    struct.pack_into("<H", e, 18, (46 << 9) | (12 << 5) | 13)
+    struct.pack_into("<H", e, 24, (46 << 9) | (12 << 5) | 13)
+    struct.pack_into("<H", e, 26, cluster)
+    struct.pack_into("<I", e, 28, size)
+    return bytes(e)
+data_off = (reserved + nfats * spf + root_secs) * ss
+def put(n, raw):
+    off = data_off + (n - 2) * clus_bytes
+    blob[off:off + len(raw)] = raw
+def dirblk(entries):
+    raw = bytearray(clus_bytes)
+    for i, e in enumerate(entries):
+        raw[i * 32:(i + 1) * 32] = e
+    return raw
+root_off = (reserved + nfats * spf) * ss
+root = bytearray(root_secs * ss)
+root[0:32] = ent("", "", 0x08, 0, 0)
+root[32:64] = ent("EFI", "", 0x10, 2, 0)
+blob[root_off:root_off + len(root)] = root
+put(2, dirblk([
+    ent(".", "", 0x10, 2, 0),
+    ent("..", "", 0x10, 0, 0),
+    ent("BOOT", "", 0x10, 3, 0),
+]))
+put(3, dirblk([
+    ent(".", "", 0x10, 3, 0),
+    ent("..", "", 0x10, 2, 0),
+    ent("BOOTX64", "EFI", 0x20, 4, len(payload)),
+]))
+pad = payload + bytes((-len(payload)) % clus_bytes)
+for i in range(nfile):
+    put(4 + i, pad[i * clus_bytes:(i + 1) * clus_bytes])
+Path(out_path).write_bytes(blob)
+print("EFI", len(payload), "bytes on", len(blob), "byte FAT16")
+PY
+sync
+
+install -d "$work/iso/EFI/BOOT"
+cp -a "$work/BOOTX64.EFI" "$work/iso/EFI/BOOT/BOOTX64.EFI"
+run_xorriso -as mkisofs \
+  -iso-level 3 \
+  -V FOLIOISO \
+  -R -J \
+  -e boot/efi.img \
+  -no-emul-boot \
+  -append_partition 2 0xef "$efi" \
+  -appended_part_as_gpt \
+  -o "$out" \
+  "$work/iso"
+sync
+finished=1
+trap - ERR
+rm -rf "$work"
+/usr/local/sbin/folio-record "Pressed an edition" \
+  "Bootable ISO at $out. Left out /sources, package caches, and this machine's password. The edition signs in as vaan. The published password is folio."
+echo "ISO $out"
+ls -lh "$out"

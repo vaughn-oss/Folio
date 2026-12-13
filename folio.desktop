@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+GenericName=Manuscript
+Comment=Read the ledger, or press an edition
+Exec=folio-book
+Icon=/usr/share/folio/icon.png
+Terminal=false
+Categories=System;
+Keywords=folio;ledger;install;iso;
+StartupNotify=true

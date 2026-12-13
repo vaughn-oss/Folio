@@ -1,0 +1,39 @@
+#!/bin/bash
+# Bind the desk: paper field, vermilion rule. Run from the graphical session.
+set -euo pipefail
+img=/usr/share/folio/wallpaper.png
+panel=/usr/share/folio/panel.png
+[ -f "$img" ] || { echo "missing wallpaper" >&2; exit 1; }
+
+mapfile -t props < <(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep '/last-image$' || true)
+if [ "${#props[@]}" -eq 0 ]; then
+  props=(
+    /backdrop/screen0/monitor0/workspace0/last-image
+    /backdrop/screen0/monitorVirtual-1/workspace0/last-image
+    /backdrop/screen0/monitorscreen/workspace0/last-image
+  )
+fi
+for p in "${props[@]}"; do
+  xfconf-query -c xfce4-desktop -p "$p" -n -t string -s "$img" || \
+    xfconf-query -c xfce4-desktop -p "$p" -t string -s "$img" || true
+  style=${p%/last-image}/image-style
+  xfconf-query -c xfce4-desktop -p "$style" -n -t int -s 5 || true
+done
+
+# The top bar is ink, so the Applications label stays light on a dark field.
+# Only panel-1 gets this image. The dock keeps its own background.
+xfconf-query -c xfce4-panel -p /panels/dark-mode -n -t bool -s true || \
+  xfconf-query -c xfce4-panel -p /panels/dark-mode -t bool -s true || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/size -t int -s 36 || \
+  xfconf-query -c xfce4-panel -p /panels/panel-1/size -n -t int -s 36 || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -n -t int -s 2 || \
+  xfconf-query -c xfce4-panel -p /panels/panel-1/background-style -t int -s 2 || true
+xfconf-query -c xfce4-panel -p /panels/panel-1/background-image -n -t string -s "$panel" || \
+  xfconf-query -c xfce4-panel -p /panels/panel-1/background-image -t string -s "$panel" || true
+
+xfdesktop --reload >/dev/null 2>&1 || true
+
+if ! grep -q "title: The desk was bound" /var/lib/folio/ledger/*.md 2>/dev/null; then
+  folio log "The desk was bound" "The desktop field is paper, with a vermilion spine. The top bar is ink so the Applications label can be read, with a vermilion rule." || true
+fi
+echo LOOK_OK

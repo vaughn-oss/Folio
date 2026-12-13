@@ -5,16 +5,33 @@ export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
 
 yes=0
 dev=
+user=
+pwfile=
 while [ $# -gt 0 ]; do
   case "$1" in
     --yes) yes=1; shift ;;
+    --user)
+      user=${2:-}
+      shift 2
+      ;;
+    --password-file)
+      pwfile=${2:-}
+      shift 2
+      ;;
     -h|--help)
-      echo "usage: folio-press --yes /dev/sdX"
+      echo "usage: folio-press --yes --user NAME --password-file PATH /dev/sdX"
       echo "Erases that disk and formats it: boot area, swap, and the system."
-      echo "Refuses the disk Folio is running from."
+      echo "Creates NAME on the new disk. Refuses the disk Folio is running from."
       exit 0
       ;;
-    *) dev=$1; shift ;;
+    *)
+      if [ -n "$dev" ]; then
+        echo "usage: folio-press --yes --user NAME --password-file PATH /dev/sdX" >&2
+        exit 1
+      fi
+      dev=$1
+      shift
+      ;;
   esac
 done
 
@@ -22,9 +39,62 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "folio-press must be root" >&2
   exit 1
 fi
-if [ "$yes" != 1 ] || [ -z "$dev" ]; then
-  echo "usage: folio-press --yes /dev/sdX" >&2
+if [ "$yes" != 1 ] || [ -z "$dev" ] || [ -z "$user" ] || [ -z "$pwfile" ]; then
+  echo "usage: folio-press --yes --user NAME --password-file PATH /dev/sdX" >&2
   echo "Refuses the disk Folio is running from." >&2
+  exit 1
+fi
+
+case "$pwfile" in
+  /tmp/folio-account-*) ;;
+  *)
+    echo "Refused password file." >&2
+    exit 1
+    ;;
+esac
+if [ ! -f "$pwfile" ] || [ -L "$pwfile" ]; then
+  echo "The password file is not a regular file." >&2
+  exit 1
+fi
+pw=$(<"$pwfile") || {
+  echo "The account password could not be read." >&2
+  exit 1
+}
+rm -f -- "$pwfile"
+pwfile=
+if [ -z "$pw" ]; then
+  unset pw
+  echo "The account password was empty." >&2
+  exit 1
+fi
+case "$user" in
+  [a-z]*) ;;
+  *)
+    unset pw
+    echo "Refused account name." >&2
+    exit 1
+    ;;
+esac
+if ! printf '%s' "$user" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$'; then
+  unset pw
+  echo "Refused account name." >&2
+  exit 1
+fi
+case "$user" in
+  root|bin|daemon|nobody|nfsnobody)
+    unset pw
+    echo "Refused account name." >&2
+    exit 1
+    ;;
+esac
+hash=$(printf '%s' "$pw" | openssl passwd -6 -stdin) || {
+  unset pw
+  echo "The account password could not be stored." >&2
+  exit 1
+}
+unset pw
+if [ -z "$hash" ]; then
+  echo "The account password could not be stored." >&2
   exit 1
 fi
 
@@ -38,33 +108,20 @@ case "$base" in
 esac
 [ -b "$dev" ] || { echo "Not a disk: $dev" >&2; exit 1; }
 
-root_disk() {
-  python3 - << 'PY'
-import os
-maj = None
-with open("/proc/self/mountinfo") as f:
-    for line in f:
-        parts = line.split()
-        if len(parts) > 4 and parts[4] == "/":
-            maj = parts[2]
-            break
-if not maj:
-    raise SystemExit(0)
-target = os.readlink("/sys/dev/block/" + maj)
-mark = "/block/"
-i = target.find(mark)
-if i < 0:
-    raise SystemExit(0)
-rest = target[i + len(mark):]
-print(rest.split("/", 1)[0])
-PY
-}
-
-running=$(root_disk || true)
-if [ -z "$running" ] || [ "$running" = "$base" ]; then
-  echo "Refused: $dev is this manuscript, or the running disk could not be named." >&2
+if [ ! -x /usr/local/sbin/folio-accounts ]; then
+  echo "folio-accounts is missing. The press would keep this machine's account." >&2
   exit 1
 fi
+refused_list=$(/usr/local/sbin/folio-accounts running-disks)
+while IFS= read -r running; do
+  [ -n "$running" ] || continue
+  if [ "$running" = "$base" ]; then
+    echo "Refused: $dev is this manuscript." >&2
+    exit 1
+  fi
+done << EOF
+$refused_list
+EOF
 
 if findmnt -n "$dev" >/dev/null 2>&1; then
   echo "Refused: $dev is mounted" >&2
@@ -78,7 +135,7 @@ for p in "${dev}"[0-9]* "${dev}"p[0-9]*; do
   fi
 done
 
-for tool in sfdisk mkfs.ext4 mkswap blkid tar grub-install blockdev python3; do
+for tool in sfdisk mkfs.ext4 mkswap blkid tar grub-install blockdev python3 openssl; do
   command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 
@@ -240,8 +297,17 @@ tar -C / -cf - \
   --exclude=./arch/dev/* \
   --exclude=./arch/run \
   --exclude=./arch/run/* \
-  --exclude=./home/vaan/.cache \
-  --exclude=./home/vaan/.cache/* \
+  --exclude=./home \
+  --exclude=./home/* \
+  --exclude=./arch/home \
+  --exclude=./arch/home/* \
+  --exclude=./root/.ssh \
+  --exclude=./root/.ssh/* \
+  --exclude=./root/.bash_history \
+  --exclude=./root/.cache \
+  --exclude=./root/.cache/* \
+  --exclude=./var/lib/AccountsService/users \
+  --exclude=./var/lib/AccountsService/users/* \
   . | tar -C "$mnt" -xpf -
 tar_rc=$?
 set -e
@@ -290,15 +356,18 @@ if [ -x "$mnt/usr/lib/folio/desktops/xfce.install" ]; then
   chroot "$mnt" /usr/lib/folio/desktops/xfce.install
 fi
 
+/usr/local/sbin/folio-accounts install-user "$mnt" "$user" "$hash"
+unset hash
+
 if [ -x "$mnt/usr/local/sbin/folio-record" ]; then
   chroot "$mnt" /usr/local/sbin/folio-record \
     "This disk was pressed" \
-    "Pressed from the manuscript onto $dev. This copy keeps the account. It is not the public edition."
+    "Pressed onto $dev for the account $user. The account from the machine that pressed this disk was not copied. This is not the public edition."
 fi
 
 sync
 cleanup
 trap - ERR
 /usr/local/sbin/folio-record "Pressed onto $dev" \
-  "A private copy was pressed onto $dev. This copy keeps the account and the sources tree. It is not the public edition."
+  "A copy was pressed onto $dev for the account $user. Personal accounts from this machine were not kept. Sources stay on this private copy. It is not the public edition."
 echo "PRESSED $dev"

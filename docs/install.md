@@ -12,9 +12,11 @@ Booting this disc, and installing it onto another disk, have not been carried th
 
 The public disc is UEFI only. Its volume name is `FOLIOISO`. The boot menu entry is **Folio**.
 
-The disc signs in by itself as **vaan**. The published password is **folio**. Root has no password on the public disc.
+The disc signs in by itself as **live**. The published password is **folio**. Root has no password on the public disc. The account from the machine that pressed the disc is not on it.
 
-The public disc leaves out the build sources, the package caches, and the password of the machine that pressed it. A disc is a snapshot. Changes made on the manuscript after the press are not on that disc.
+Firmware Secure Boot has to be off. The EFI boot file is not signed for firmware keys.
+
+The public disc leaves out personal home directories, the build sources, the package caches, and the password of the machine that pressed it. A disc is a snapshot. Changes made on the manuscript after the press are not on that disc.
 
 While the disc is running, treat it as a place to look and to press from. If the live system cannot keep writes, the disc itself stays unchanged. A copy that keeps your work is a disk you install onto.
 
@@ -30,7 +32,7 @@ This is the only setting Folio has been used in.
 4. Add a second, empty virtual disk, larger than the disc. The installer needs room for the system, a 512 MiB boot area, and 2 GiB of swap.
 5. Boot the disc.
 
-The desktop opens as vaan. Xfce is the desk.
+The desktop opens as live. Xfce is the desk.
 
 ## Install onto the empty disk
 
@@ -40,7 +42,9 @@ Choose **Press a disk**.
 
 **Format this disk for me** is already on. Leave it on. The button reads **Erase and install**.
 
-Pick the empty disk. The disk this system is running from is listed and refused. If that is the only disk, the button stays grey. Attach another disk and open the list again.
+Pick the empty disk. The disk this system is running from is listed and refused. A live disc is not that disk, so the empty disk can be chosen. If the only disk is the one Folio is running from, the button stays grey. Attach another disk and open the list again.
+
+Fill in **Account on this computer**. Type a username, then the password twice. That account is created on the new disk. The live account, and any account from the machine that pressed the disc, are not kept. The password for this account is not the password that authorizes the press, and it is not written into the ledger.
 
 Read the confirmation. It names the disk and the layout:
 
@@ -50,7 +54,7 @@ Read the confirmation. It names the disk and the layout:
 
 **Erase and install** deletes that disk. **Go back** leaves it alone.
 
-The press then asks for the account password. On the public disc that password is `folio`. It authorizes the press once. It is not written into the ledger.
+The press then asks for the password that authorizes the press. On the public disc that password is `folio`. It authorizes the press once. It is not the password of the new account, and it is not written into the ledger.
 
 When the press finishes, the empty disk holds:
 
@@ -60,7 +64,7 @@ When the press finishes, the empty disk holds:
 | Second | 2 GiB | FOLIOSWAP | swap |
 | The rest | whatever remains | FOLIO | the system |
 
-The copy keeps the account that was on the disc. The public disc did not carry the build sources or the package caches, so those are not on the installed disk either. Xfce is set as the desk. Shut down, detach the disc, and boot the new disk with UEFI.
+The installed disk has the account you typed. The greeter asks for it. Xfce is the desk. The public disc did not carry personal homes, the build sources, or the package caches, so those are not on the installed disk either. Shut down, detach the disc, and boot the new disk with UEFI. Secure Boot stays off.
 
 ## If you turn formatting off
 

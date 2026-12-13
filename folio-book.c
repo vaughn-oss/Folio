@@ -66,6 +66,8 @@ typedef struct {
     GtkWidget *bar;
     guint pulse;
     char *logfile;
+    char *secret;
+    char *keep_user;
 } PressWatch;
 
 static void apply_css(void) {
@@ -379,10 +381,23 @@ static void on_press_done(GPid pid, gint status, gpointer data) {
         set_view_text(w->status, msg);
     g_free(log);
     g_free(w->logfile);
+    if (w->secret) {
+        unlink(w->secret);
+        g_free(w->secret);
+    }
+    g_free(w->keep_user);
     g_free(w);
 }
 
-static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, char **argv, const char *password) {
+static void drop_owned(char *secret, char *keep_user) {
+    if (secret) {
+        unlink(secret);
+        g_free(secret);
+    }
+    g_free(keep_user);
+}
+
+static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, char **argv, const char *password, char *secret, char *keep_user) {
     int inpipe[2];
     int logfd;
     pid_t pid;
@@ -391,10 +406,12 @@ static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, ch
 
     if (!password || !password[0]) {
         set_view_text(status, "The press was not signed.");
+        drop_owned(secret, keep_user);
         return;
     }
     if (pipe(inpipe) != 0) {
         set_view_text(status, "The press could not be started.");
+        drop_owned(secret, keep_user);
         return;
     }
     logfd = open(logpath, O_CREAT | O_TRUNC | O_WRONLY, 0600);
@@ -402,6 +419,7 @@ static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, ch
         close(inpipe[0]);
         close(inpipe[1]);
         set_view_text(status, "The press could not be started.");
+        drop_owned(secret, keep_user);
         return;
     }
     pid = fork();
@@ -410,6 +428,7 @@ static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, ch
         close(inpipe[1]);
         close(logfd);
         set_view_text(status, "The press could not be started.");
+        drop_owned(secret, keep_user);
         return;
     }
     if (pid == 0) {
@@ -445,6 +464,8 @@ static void start_press(GtkWidget *status, GtkWidget *button, GtkWidget *bar, ch
     watch->button = button;
     watch->bar = bar;
     watch->logfile = g_strdup(logpath);
+    watch->secret = secret;
+    watch->keep_user = keep_user;
     gtk_widget_set_sensitive(button, FALSE);
     gtk_widget_show(bar);
     gtk_progress_bar_pulse(GTK_PROGRESS_BAR(bar));
@@ -489,6 +510,88 @@ static void find_root_disk(char *out, size_t n) {
         break;
     }
     fclose(f);
+}
+
+static int real_disk_name(const char *name) {
+    return name && (g_str_has_prefix(name, "sd") || g_str_has_prefix(name, "vd") ||
+        g_str_has_prefix(name, "hd") || g_str_has_prefix(name, "nvme") ||
+        g_str_has_prefix(name, "mmcblk"));
+}
+
+static GHashTable *refused_set(void) {
+    static GHashTable *set;
+    gchar *out = NULL;
+    gint status = -1;
+    char root[64];
+    if (set)
+        return set;
+    set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    {
+        gchar *argv[] = {"/usr/local/sbin/folio-accounts", "running-disks", NULL};
+        if (g_spawn_sync(NULL, argv, NULL, 0, NULL, NULL, &out, NULL, &status, NULL)
+            && WIFEXITED(status) && WEXITSTATUS(status) == 0 && out) {
+            gchar **lines = g_strsplit(out, "\n", -1);
+            int i;
+            for (i = 0; lines && lines[i]; i++) {
+                if (lines[i][0])
+                    g_hash_table_insert(set, g_strdup(lines[i]), GINT_TO_POINTER(1));
+            }
+            g_strfreev(lines);
+        }
+    }
+    g_free(out);
+    find_root_disk(root, sizeof root);
+    if (real_disk_name(root))
+        g_hash_table_insert(set, g_strdup(root), GINT_TO_POINTER(1));
+    return set;
+}
+
+static int account_name_ok(const char *name) {
+    const char *p;
+    size_t n;
+    if (!name)
+        return 0;
+    n = strlen(name);
+    if (n < 1 || n > 32 || name[0] < 'a' || name[0] > 'z')
+        return 0;
+    if (!strcmp(name, "root") || !strcmp(name, "bin") || !strcmp(name, "daemon") ||
+        !strcmp(name, "nobody") || !strcmp(name, "nfsnobody"))
+        return 0;
+    for (p = name; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '-'))
+            return 0;
+    }
+    return 1;
+}
+
+static char *write_secret(const char *password) {
+    char path[] = "/tmp/folio-account-XXXXXX";
+    int fd;
+    size_t n;
+    size_t off = 0;
+    fd = mkstemp(path);
+    if (fd < 0)
+        return NULL;
+    if (fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(path);
+        return NULL;
+    }
+    n = strlen(password);
+    while (off < n) {
+        ssize_t wrote = write(fd, password + off, n - off);
+        if (wrote < 0) {
+            close(fd);
+            unlink(path);
+            return NULL;
+        }
+        off += (size_t)wrote;
+    }
+    if (close(fd) != 0) {
+        unlink(path);
+        return NULL;
+    }
+    return g_strdup(path);
 }
 
 static void format_bytes(char *out, size_t n, unsigned long long bytes) {
@@ -549,7 +652,8 @@ static int confirm_format(GtkWindow *parent, const char *plain) {
         "Boot area, so the computer can start.\n"
         "Swap.\n"
         "The rest of the disk for Folio.\n\n"
-        "Your account and the sources tree are copied. "
+        "The account you type is created on this disk. "
+        "The account on this machine is not copied. "
         "The disk this manuscript is using stays untouched.\n\n"
         "Everything on the chosen disk will be deleted.",
         plain && plain[0] ? plain : "The disk you selected");
@@ -581,9 +685,16 @@ static void on_press_disk(GtkWidget *button, gpointer win) {
     GtkWidget *confirm = g_object_get_data(G_OBJECT(win), "confirm");
     GtkWidget *status = g_object_get_data(G_OBJECT(win), "status");
     GtkWidget *bar = g_object_get_data(G_OBJECT(win), "bar");
+    GtkWidget *user_entry = g_object_get_data(G_OBJECT(win), "account");
+    GtkWidget *pass_entry = g_object_get_data(G_OBJECT(win), "account-pass");
+    GtkWidget *again_entry = g_object_get_data(G_OBJECT(win), "account-again");
     const char *typed;
+    char *again;
+    char *user;
+    char *account_pw;
+    char *secret = NULL;
     char *pw;
-    char *argv[9];
+    char *argv[13];
     if (!dev || !dev[0]) {
         set_view_text(status, "Choose a disk.");
         return;
@@ -592,20 +703,56 @@ static void on_press_disk(GtkWidget *button, gpointer win) {
         set_view_text(status, "That disk is this manuscript. Folio will not press it.");
         return;
     }
+    user = g_strdup(gtk_entry_get_text(GTK_ENTRY(user_entry)));
+    account_pw = g_strdup(gtk_entry_get_text(GTK_ENTRY(pass_entry)));
+    again = g_strdup(gtk_entry_get_text(GTK_ENTRY(again_entry)));
+    gtk_entry_set_text(GTK_ENTRY(pass_entry), "");
+    gtk_entry_set_text(GTK_ENTRY(again_entry), "");
+    if (!account_name_ok(user)) {
+        set_view_text(status, "Use a short account name: a letter, then letters, digits, _ or -.");
+        wipe(account_pw);
+        wipe(again);
+        g_free(user);
+        return;
+    }
+    if (!account_pw[0] || strcmp(account_pw, again) != 0) {
+        set_view_text(status, "Type the account password twice, and make them match.");
+        wipe(account_pw);
+        wipe(again);
+        g_free(user);
+        return;
+    }
+    wipe(again);
     if (format_for_me(win)) {
         const char *plain = g_object_get_data(G_OBJECT(win), "plain");
-        if (!confirm_format(GTK_WINDOW(win), plain))
+        if (!confirm_format(GTK_WINDOW(win), plain)) {
+            wipe(account_pw);
+            g_free(user);
             return;
+        }
     } else {
         typed = gtk_entry_get_text(GTK_ENTRY(confirm));
         if (!typed || strcmp(typed, dev) != 0) {
             set_view_text(status, "Type the device name exactly to confirm.");
+            wipe(account_pw);
+            g_free(user);
             return;
         }
     }
-    pw = ask_password(GTK_WINDOW(win));
-    if (!pw)
+    secret = write_secret(account_pw);
+    wipe(account_pw);
+    if (!secret) {
+        set_view_text(status, "The account password could not be stored for the press.");
+        g_free(user);
         return;
+    }
+    pw = ask_password(GTK_WINDOW(win));
+    if (!pw) {
+        unlink(secret);
+        g_free(secret);
+        g_free(user);
+        return;
+    }
     argv[0] = "sudo";
     argv[1] = "-S";
     argv[2] = "-p";
@@ -613,9 +760,13 @@ static void on_press_disk(GtkWidget *button, gpointer win) {
     argv[4] = "--";
     argv[5] = "/usr/local/sbin/folio-press";
     argv[6] = "--yes";
-    argv[7] = (char *)dev;
-    argv[8] = NULL;
-    start_press(status, button, bar, argv, pw);
+    argv[7] = "--user";
+    argv[8] = user;
+    argv[9] = "--password-file";
+    argv[10] = secret;
+    argv[11] = (char *)dev;
+    argv[12] = NULL;
+    start_press(status, button, bar, argv, pw, secret, user);
     wipe(pw);
 }
 
@@ -629,24 +780,29 @@ static void open_disk(void) {
     GtkWidget *format;
     GtkWidget *hint;
     GtkWidget *confirm;
+    GtkWidget *account_label;
+    GtkWidget *account;
+    GtkWidget *account_pass;
+    GtkWidget *account_again;
     GtkWidget *status;
     GtkWidget *bar;
     GtkWidget *press;
     GtkWidget *buttons;
     DIR *dir;
     struct dirent *de;
-    char root[64];
+    GHashTable *refused_names;
+    int named;
     int any_other = 0;
     int any = 0;
-    char banner_text[256];
+    char banner_text[320];
 
     win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "Press a disk");
     gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(main_window));
-    gtk_window_set_default_size(GTK_WINDOW(win), 680, 560);
+    gtk_window_set_default_size(GTK_WINDOW(win), 720, 760);
     page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(page), 18);
-    intro = gtk_label_new("A private press keeps your account and the sources tree. Format this disk for me erases the chosen disk and sets it up.");
+    intro = gtk_label_new("Type the account for this computer. This machine's account is not copied. Format this disk for me erases the chosen disk and sets it up.");
     gtk_label_set_line_wrap(GTK_LABEL(intro), TRUE);
     gtk_widget_set_halign(intro, GTK_ALIGN_START);
     banner = gtk_label_new("");
@@ -665,6 +821,18 @@ static void open_disk(void) {
     gtk_widget_set_halign(hint, GTK_ALIGN_START);
     confirm = gtk_entry_new();
     gtk_entry_set_placeholder_text(GTK_ENTRY(confirm), "Type /dev/sdX to confirm");
+    account_label = gtk_label_new("Account on this computer");
+    gtk_widget_set_halign(account_label, GTK_ALIGN_START);
+    account = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(account), "Username");
+    account_pass = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(account_pass), FALSE);
+    gtk_entry_set_input_purpose(GTK_ENTRY(account_pass), GTK_INPUT_PURPOSE_PASSWORD);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(account_pass), "Password for this account");
+    account_again = gtk_entry_new();
+    gtk_entry_set_visibility(GTK_ENTRY(account_again), FALSE);
+    gtk_entry_set_input_purpose(GTK_ENTRY(account_again), GTK_INPUT_PURPOSE_PASSWORD);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(account_again), "Type the password again");
     status = gtk_text_view_new();
     gtk_text_view_set_editable(GTK_TEXT_VIEW(status), FALSE);
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(status), GTK_WRAP_WORD);
@@ -676,6 +844,9 @@ static void open_disk(void) {
     gtk_widget_set_sensitive(press, FALSE);
     gtk_box_pack_end(GTK_BOX(buttons), press, FALSE, FALSE, 0);
     g_object_set_data(G_OBJECT(win), "confirm", confirm);
+    g_object_set_data(G_OBJECT(win), "account", account);
+    g_object_set_data(G_OBJECT(win), "account-pass", account_pass);
+    g_object_set_data(G_OBJECT(win), "account-again", account_again);
     g_object_set_data(G_OBJECT(win), "format", format);
     g_object_set_data(G_OBJECT(win), "status", status);
     g_object_set_data(G_OBJECT(win), "bar", bar);
@@ -684,7 +855,8 @@ static void open_disk(void) {
     g_signal_connect(format, "toggled", G_CALLBACK(on_format_toggled), win);
     g_signal_connect(press, "clicked", G_CALLBACK(on_press_disk), win);
 
-    find_root_disk(root, sizeof root);
+    refused_names = refused_set();
+    named = g_hash_table_size(refused_names) > 0;
     dir = opendir("/sys/block");
     if (dir) {
         while ((de = readdir(dir)) != NULL) {
@@ -717,14 +889,12 @@ static void open_disk(void) {
             snprintf(mpath, sizeof mpath, "/sys/block/%s/device/model", name);
             if (g_file_get_contents(mpath, &model, NULL, NULL))
                 g_strstrip(model);
-            refused = (root[0] == 0) || (strcmp(name, root) == 0);
+            refused = g_hash_table_lookup(refused_names, name) != NULL;
             if (!refused)
                 any_other = 1;
             any = 1;
             dev = g_strdup_printf("/dev/%s", name);
-            if (refused && root[0] == 0)
-                label = g_strdup_printf("%s    %s    refused, the running disk is unnamed", dev, human);
-            else if (refused)
+            if (refused)
                 label = g_strdup_printf("%s    %s    %s    this manuscript", dev, human, model ? model : "");
             else
                 label = g_strdup_printf("%s    %s    %s", dev, human, model ? model : "");
@@ -748,15 +918,15 @@ static void open_disk(void) {
         }
         closedir(dir);
     }
-    if (root[0] == 0)
+    if (!any_other && named)
         snprintf(banner_text, sizeof banner_text,
-            "Folio could not name the running disk, so it will not press.");
-    else if (!any_other)
+            "The only disk is this manuscript. Attach another disk, and Folio can format it for you.");
+    else if (!named)
         snprintf(banner_text, sizeof banner_text,
-            "The only disk is this manuscript (%s). Attach another disk, and Folio can format it for you.", root);
+            "The disc is not one of these disks. Choose the disk to install onto. Format this disk for me is on.");
     else
         snprintf(banner_text, sizeof banner_text,
-            "Running disk %s stays refused. Choose another. Format this disk for me is on.", root);
+            "The disk this manuscript is using stays refused. Choose another. Format this disk for me is on.");
     if (!any)
         snprintf(banner_text, sizeof banner_text, "No disk could be named.");
     gtk_label_set_text(GTK_LABEL(banner), banner_text);
@@ -766,6 +936,10 @@ static void open_disk(void) {
     gtk_box_pack_start(GTK_BOX(page), scroll, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(page), format, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), hint, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), account_label, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), account, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), account_pass, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(page), account_again, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), confirm, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), status, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(page), bar, FALSE, FALSE, 0);
@@ -807,7 +981,7 @@ static void on_press_iso(GtkWidget *button, gpointer win) {
     pw = ask_password(GTK_WINDOW(win));
     if (!pw)
         return;
-    start_press(status, button, bar, argv, pw);
+    start_press(status, button, bar, argv, pw, NULL, NULL);
     wipe(pw);
 }
 
@@ -855,7 +1029,7 @@ static void on_install_desk(GtkWidget *button, gpointer win) {
         for (i = 0; i < 9; i++)
             full[i] = argv[i];
         full[9] = NULL;
-        start_press(status, button, bar, full, pw);
+        start_press(status, button, bar, full, pw, NULL, NULL);
     }
     wipe(pw);
     g_free(copy);
@@ -938,8 +1112,8 @@ static void open_iso(void) {
     page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_container_set_border_width(GTK_CONTAINER(page), 18);
     intro = gtk_label_new(
-        "A public edition leaves out /sources and package caches. "
-        "This machine's password is not copied. The disc signs in by itself, "
+        "A public edition leaves out personal homes, /sources, and package caches. "
+        "This machine's account is not copied. The disc signs in as live, "
         "and the published password is folio.");
     gtk_label_set_line_wrap(GTK_LABEL(intro), TRUE);
     gtk_widget_set_halign(intro, GTK_ALIGN_START);

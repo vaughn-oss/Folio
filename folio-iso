@@ -18,7 +18,7 @@ usage: folio-iso [--check] [--initrd] [--yes] [file.iso]
   default   report whether an edition can be pressed
   --initrd  build only the boot ramdisk
   --yes     press a bootable ISO
-The public edition leaves out /sources and this machine's password.
+The public edition leaves out personal homes, /sources, and this machine's account.
 EOF
       exit 0
       ;;
@@ -115,8 +115,9 @@ else
   echo "  ready: no"
   echo "  $why"
 fi
-echo "The public edition does not copy this machine's password."
-echo "The disc signs in by itself. The published password is folio."
+echo "The public edition does not copy this machine's password or its account."
+echo "Personal home directories are left off the disc."
+echo "The disc signs in as live. The published password is folio."
 
 if [ "$initrd_only" != 1 ] && [ "$yes" != 1 ]; then
   [ "$ready" = 1 ]
@@ -450,8 +451,9 @@ cp -a /usr/share/folio/COLOPHON "$work/iso/FOLIO.txt"
 cat >> "$work/iso/FOLIO.txt" << 'EOF'
 
 This disc is the public edition.
-Sign-in is automatic. The published password is folio.
-Left out: /sources, package caches, and the password of the machine that pressed it.
+Sign-in is automatic for the live account. The published password is folio.
+The account from the machine that pressed this disc is not on it.
+Left out: personal homes, /sources, package caches, and that machine's password.
 EOF
 
 img=$work/iso/folio.img
@@ -485,10 +487,17 @@ tar -C / -cf - \
   --exclude=./var/lib/folio/folio.iso \
   --exclude=./var/lib/folio/folio.img \
   --exclude=./var/lib/folio/initrd.img \
-  --exclude=./home/vaan/.cache \
-  --exclude=./home/vaan/.cache/* \
-  --exclude=./home/vaan/.bash_history \
-  --exclude=./home/vaan/.Xauthority \
+  --exclude=./home \
+  --exclude=./home/* \
+  --exclude=./arch/home \
+  --exclude=./arch/home/* \
+  --exclude=./root/.ssh \
+  --exclude=./root/.ssh/* \
+  --exclude=./root/.bash_history \
+  --exclude=./root/.cache \
+  --exclude=./root/.cache/* \
+  --exclude=./var/lib/AccountsService/users \
+  --exclude=./var/lib/AccountsService/users/* \
   . | tar -C "$mnt" -xpf -
 tar_rc=$?
 set -e
@@ -498,57 +507,32 @@ if [ "$tar_rc" -gt 1 ]; then
 fi
 mkdir -p "$mnt"/{dev,proc,sys,run,tmp,mnt,sources}
 chmod 1777 "$mnt/tmp"
+if [ ! -x /usr/local/sbin/folio-accounts ]; then
+  echo "folio-accounts is missing. The disc would keep this machine's account." >&2
+  exit 1
+fi
 hash=$(openssl passwd -6 folio)
-python3 - "$mnt" "$hash" << 'PY'
+/usr/local/sbin/folio-accounts scrub-disc "$mnt" "$hash"
+unset hash
+python3 - "$mnt" << 'PY'
 import sys
 from pathlib import Path
-mnt, h = sys.argv[1], sys.argv[2]
+mnt = sys.argv[1]
 if mnt.rstrip("/") in ("", "/"):
-    raise SystemExit("refusing to scrub the running system")
-shadow = Path(mnt) / "etc/shadow"
-lines = []
-for line in shadow.read_text().splitlines():
-    p = line.split(":")
-    if len(p) >= 2 and p[0] == "vaan":
-        p[1] = h
-    elif len(p) >= 2 and p[0] == "root":
-        p[1] = "*"
-    lines.append(":".join(p))
-shadow.write_text("\n".join(lines) + "\n")
-shadow.chmod(0o600)
-conf = Path(mnt) / "etc/lightdm/lightdm.conf"
-text = conf.read_text() if conf.exists() else "[Seat:*]\n"
-out, seen = [], {"user": False, "timeout": False, "session": False}
-for line in text.splitlines():
-    if line.startswith("autologin-user="):
-        out.append("autologin-user=vaan"); seen["user"] = True
-    elif line.startswith("autologin-user-timeout="):
-        out.append("autologin-user-timeout=0"); seen["timeout"] = True
-    elif line.startswith("autologin-session="):
-        out.append("autologin-session=xfce"); seen["session"] = True
-    else:
-        out.append(line)
-blob = "\n".join(out)
-if "[Seat:*]" not in blob and "[SeatDefaults]" not in blob:
-    out.append("[Seat:*]")
-if not seen["user"]:
-    out.append("autologin-user=vaan")
-if not seen["timeout"]:
-    out.append("autologin-user-timeout=0")
-if not seen["session"]:
-    out.append("autologin-session=xfce")
-conf.parent.mkdir(parents=True, exist_ok=True)
-conf.write_text("\n".join(out) + "\n")
-mid = Path(mnt) / "etc/machine-id"
+    raise SystemExit("refusing to edit the running system")
+root = Path(mnt)
+mid = root / "etc/machine-id"
 mid.write_text("")
-for key in Path(mnt, "etc/ssh").glob("ssh_host_*") if Path(mnt, "etc/ssh").exists() else []:
-    key.unlink()
-Path(mnt, "etc/folio-edition.txt").write_text(
+ssh = root / "etc/ssh"
+if ssh.is_dir():
+    for key in ssh.glob("ssh_host_*"):
+        key.unlink()
+(root / "etc/folio-edition.txt").write_text(
     "Folio 13.1 manuscript edition\n\n"
     "This disc is a pressed copy. It is not the machine it was pressed from.\n"
-    "Sign-in is automatic for vaan. The published password is folio.\n"
-    "The password of the machine that pressed this disc was not copied.\n"
-    "Left out: /sources, package caches, and the press files.\n"
+    "Sign-in is automatic for live. The published password is folio.\n"
+    "The account and password of the machine that pressed this disc were not copied.\n"
+    "Left out: personal homes, /sources, package caches, and that machine's password.\n"
 )
 PY
 umount "$mnt"
@@ -691,6 +675,6 @@ finished=1
 trap - ERR
 rm -rf "$work"
 /usr/local/sbin/folio-record "Pressed an edition" \
-  "Bootable ISO at $out. Left out /sources, package caches, and this machine's password. The edition signs in as vaan. The published password is folio."
+  "Bootable ISO at $out. Left out personal homes, /sources, package caches, and this machine's account. The edition signs in as live. The published password is folio."
 echo "ISO $out"
 ls -lh "$out"

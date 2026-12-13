@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# Edit accounts on a mounted Folio copy. This never changes the running system.
+import os
+import shutil
+import sys
+from pathlib import Path
+
+LIVE = "live"
+
+
+def die(msg):
+    print(msg, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def mount_root(path):
+    mnt = Path(path).resolve()
+    if str(mnt) in ("", "/"):
+        die("refusing to edit the running system")
+    if not (mnt / "etc" / "passwd").is_file():
+        die("not a Folio root: %s" % mnt)
+    return mnt
+
+
+def lines_of(path):
+    if not path.is_file():
+        return None
+    text = path.read_text(errors="replace")
+    return text.splitlines()
+
+
+def write_lines(path, rows, mode):
+    if path.exists():
+        os.chmod(path, mode | 0o200)
+    path.write_text("\n".join(rows) + ("\n" if rows else ""))
+    os.chmod(path, mode)
+
+
+def parent_disk(name):
+    if name.startswith("nvme") or name.startswith("mmcblk"):
+        cut = name.rfind("p")
+        if cut > 0 and name[cut + 1 :].isdigit():
+            return name[:cut]
+        return name
+    base = name
+    while base and base[-1].isdigit():
+        base = base[:-1]
+    return base or name
+
+
+def real_disk(name):
+    return name.startswith(("sd", "vd", "hd", "nvme", "mmcblk"))
+
+
+def block_name(majmin):
+    link = Path("/sys/dev/block") / majmin
+    if not link.exists():
+        return ""
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return ""
+    mark = "/block/"
+    i = target.find(mark)
+    if i < 0:
+        return ""
+    rest = target[i + len(mark) :]
+    return rest.split("/", 1)[0]
+
+
+def running_disks(mountinfo):
+    refused = set()
+    for line in mountinfo.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        if parts[4] == "/":
+            name = parent_disk(block_name(parts[2]))
+            if real_disk(name):
+                refused.add(name)
+        if "-" in parts:
+            i = parts.index("-")
+            if i + 2 < len(parts) and parts[i + 1] == "iso9660":
+                src = parts[i + 2]
+                if src.startswith("/dev/"):
+                    name = parent_disk(src.rsplit("/", 1)[-1])
+                    if real_disk(name):
+                        refused.add(name)
+    return sorted(refused)
+
+
+def humans(passwd):
+    names = []
+    for line in passwd:
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            uid = int(parts[2])
+        except ValueError:
+            continue
+        if uid >= 1000 and uid != 65534 and parts[0] not in ("nobody", "nfsnobody"):
+            names.append(parts[0])
+    return names
+
+
+def member_groups(group_lines, name):
+    found = []
+    if not group_lines:
+        return found
+    for line in group_lines:
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        members = [m for m in parts[3].split(",") if m]
+        if name in members and parts[0] not in found:
+            found.append(parts[0])
+    return found
+
+
+def drop_name(rows, name, field):
+    kept = []
+    for line in rows:
+        parts = line.split(":")
+        if not parts:
+            kept.append(line)
+            continue
+        if field == 0 and parts[0] == name:
+            continue
+        if field == "members" and len(parts) >= 4:
+            members = [m for m in parts[3].split(",") if m and m != name]
+            parts[3] = ",".join(members)
+            line = ":".join(parts)
+        kept.append(line)
+    return kept
+
+
+def next_id(rows, column, start):
+    used = set()
+    for line in rows:
+        parts = line.split(":")
+        if len(parts) <= column:
+            continue
+        try:
+            used.add(int(parts[column]))
+        except ValueError:
+            continue
+    n = start
+    while n in used:
+        n += 1
+    return n
+
+
+def copy_skel(mnt, home, uid, gid):
+    if home.exists():
+        shutil.rmtree(home)
+    home.mkdir(parents=True, mode=0o755)
+    skel = mnt / "etc" / "skel"
+    if skel.is_dir():
+        for src in skel.rglob("*"):
+            rel = src.relative_to(skel)
+            dest = home / rel
+            if src.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+            elif src.is_file():
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(src.read_bytes())
+                os.chmod(dest, src.stat().st_mode & 0o777)
+    for dirpath, dirnames, filenames in os.walk(home):
+        os.chown(dirpath, uid, gid)
+        for fn in filenames:
+            os.chown(os.path.join(dirpath, fn), uid, gid)
+    os.chmod(home, 0o755)
+
+
+def remove_tree(path, mnt):
+    try:
+        path = path.resolve()
+    except OSError:
+        return
+    if path == mnt or mnt not in path.parents:
+        return
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()
+
+
+def rewrite_sudoers(mnt, old_names, new_name):
+    directory = mnt / "etc" / "sudoers.d"
+    if not directory.is_dir():
+        return
+    for path in directory.iterdir():
+        if not path.is_file():
+            continue
+        rows = []
+        changed = False
+        for line in path.read_text(errors="replace").splitlines():
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("Defaults") or stripped.startswith("%"):
+                rows.append(line)
+                continue
+            token, sep, rest = line.partition(" ")
+            if token in old_names and sep:
+                rows.append(new_name + sep + rest)
+                changed = True
+            else:
+                rows.append(line)
+        if changed:
+            write_lines(path, rows, 0o440)
+
+
+def set_lightdm(mnt, autologin):
+    conf = mnt / "etc" / "lightdm" / "lightdm.conf"
+    text = conf.read_text(errors="replace") if conf.is_file() else "[Seat:*]\n"
+    out = []
+    seen = {"user": False, "timeout": False, "session": False}
+    for line in text.splitlines():
+        if line.startswith("autologin-user=") or line.startswith("autologin-user-timeout="):
+            continue
+        if line.startswith("autologin-session=") or line.startswith("user-session="):
+            out.append("user-session=xfce")
+            seen["session"] = True
+            continue
+        out.append(line)
+    blob = "\n".join(out)
+    if "[Seat:*]" not in blob and "[SeatDefaults]" not in blob:
+        out.append("[Seat:*]")
+    if autologin:
+        out.append("autologin-user=%s" % autologin)
+        out.append("autologin-user-timeout=0")
+        out.append("autologin-session=xfce")
+    if not seen["session"]:
+        out.append("user-session=xfce")
+    conf.parent.mkdir(parents=True, exist_ok=True)
+    write_lines(conf, out, 0o644)
+
+
+def subid_range(rows, names):
+    if rows:
+        for line in rows:
+            parts = line.split(":")
+            if len(parts) >= 3 and parts[0] in names:
+                return parts[1], parts[2]
+    return "100000", "65536"
+
+
+def add_account(mnt, name, pw_hash, extra_groups):
+    passwd_path = mnt / "etc" / "passwd"
+    group_path = mnt / "etc" / "group"
+    shadow_path = mnt / "etc" / "shadow"
+    passwd = lines_of(passwd_path) or []
+    group = lines_of(group_path) or []
+    shadow = lines_of(shadow_path) or []
+    uid = next_id(passwd, 2, 1000)
+    gid = next_id(group, 2, 1000)
+    passwd.append("%s:x:%d:%d::/home/%s:/bin/bash" % (name, uid, gid, name))
+    group.append("%s:x:%d:" % (name, gid))
+    wanted = {extra for extra in extra_groups if extra and extra != name}
+    rebuilt = []
+    for line in group:
+        parts = line.split(":")
+        if parts and parts[0] in wanted and len(parts) >= 4:
+            members = [m for m in parts[3].split(",") if m]
+            if name not in members:
+                members.append(name)
+            parts[3] = ",".join(members)
+            line = ":".join(parts)
+        rebuilt.append(line)
+    group = rebuilt
+    shadow.append("%s:%s:19000:0:99999:7:::" % (name, pw_hash))
+    write_lines(passwd_path, passwd, 0o644)
+    write_lines(group_path, group, 0o644)
+    write_lines(shadow_path, shadow, 0o600)
+    gshadow = mnt / "etc" / "gshadow"
+    if gshadow.is_file():
+        rows = lines_of(gshadow) or []
+        rows.append("%s:!::" % name)
+        write_lines(gshadow, rows, 0o600)
+    for leaf, start, count in (
+        ("subuid",) + subid_range(lines_of(mnt / "etc" / "subuid"), []),
+        ("subgid",) + subid_range(lines_of(mnt / "etc" / "subgid"), []),
+    ):
+        path = mnt / "etc" / leaf
+        rows = lines_of(path) or []
+        rows.append("%s:%s:%s" % (name, start, count))
+        write_lines(path, rows, 0o644)
+    copy_skel(mnt, mnt / "home" / name, uid, gid)
+    arch_home = mnt / "arch" / "home" / name
+    if (mnt / "arch" / "home").is_dir():
+        arch_home.mkdir(parents=True, exist_ok=True)
+        os.chown(arch_home, uid, gid)
+        os.chmod(arch_home, 0o755)
+    print("account %s" % name)
+
+
+def drop_humans(mnt):
+    passwd_path = mnt / "etc" / "passwd"
+    passwd = lines_of(passwd_path) or []
+    names = humans(passwd)
+    group = lines_of(mnt / "etc" / "group") or []
+    extras = []
+    for name in names:
+        for group_name in member_groups(group, name):
+            if group_name not in names and group_name not in extras:
+                extras.append(group_name)
+    subuid = subid_range(lines_of(mnt / "etc" / "subuid"), names)
+    subgid = subid_range(lines_of(mnt / "etc" / "subgid"), names)
+    for name in names:
+        passwd = drop_name(passwd, name, 0)
+        group = drop_name(drop_name(group, name, 0), name, "members")
+        shadow = mnt / "etc" / "shadow"
+        if shadow.is_file():
+            write_lines(shadow, drop_name(lines_of(shadow) or [], name, 0), 0o600)
+        gshadow = mnt / "etc" / "gshadow"
+        if gshadow.is_file():
+            rows = drop_name(lines_of(gshadow) or [], name, 0)
+            rows = drop_name(rows, name, "members")
+            write_lines(gshadow, rows, 0o600)
+        for leaf in ("subuid", "subgid"):
+            path = mnt / "etc" / leaf
+            if path.is_file():
+                write_lines(path, drop_name(lines_of(path) or [], name, 0), 0o644)
+        remove_tree(mnt / "home" / name, mnt)
+        remove_tree(mnt / "arch" / "home" / name, mnt)
+        account = mnt / "var" / "lib" / "AccountsService" / "users" / name
+        if account.is_file():
+            account.unlink()
+    write_lines(passwd_path, passwd, 0o644)
+    write_lines(mnt / "etc" / "group", group, 0o644)
+    return names, extras, subuid, subgid
+
+
+def name_ok(name):
+    if not name or name[0] < "a" or name[0] > "z":
+        return False
+    if name in ("root", "bin", "daemon", "nobody", "nfsnobody"):
+        return False
+    if len(name) > 32:
+        return False
+    for ch in name:
+        if not (("a" <= ch <= "z") or ("0" <= ch <= "9") or ch in "_-"):
+            return False
+    return True
+
+
+def command_running():
+    try:
+        text = Path("/proc/self/mountinfo").read_text()
+    except OSError as exc:
+        die("could not read mounts: %s" % exc)
+    for name in running_disks(text):
+        print(name)
+
+
+def lock_root(mnt):
+    shadow = mnt / "etc" / "shadow"
+    if not shadow.is_file():
+        return
+    rows = []
+    for line in lines_of(shadow) or []:
+        parts = line.split(":")
+        if parts and parts[0] == "root" and len(parts) >= 2:
+            parts[1] = "*"
+            line = ":".join(parts)
+        rows.append(line)
+    write_lines(shadow, rows, 0o600)
+
+
+def command_scrub(mnt, pw_hash):
+    if not pw_hash:
+        die("missing password hash")
+    names, extras, subuid, subgid = drop_humans(mnt)
+    lock_root(mnt)
+    if "wheel" not in extras:
+        extras.append("wheel")
+    add_account(mnt, LIVE, pw_hash, extras)
+    # Replace the generic range add_account appended if we learned a real one.
+    for leaf, pair in (("subuid", subuid), ("subgid", subgid)):
+        path = mnt / "etc" / leaf
+        rows = []
+        for line in lines_of(path) or []:
+            if line.startswith(LIVE + ":"):
+                continue
+            rows.append(line)
+        rows.append("%s:%s:%s" % (LIVE, pair[0], pair[1]))
+        write_lines(path, rows, 0o644)
+    rewrite_sudoers(mnt, names, LIVE)
+    set_lightdm(mnt, LIVE)
+    if names:
+        print("left off the disc: %s" % ", ".join(names))
+    else:
+        print("left off the disc: no personal account")
+
+
+def command_install(mnt, name, pw_hash):
+    if not name_ok(name):
+        die("refused account name: %s" % (name or ""))
+    if not pw_hash:
+        die("missing password hash")
+    names, extras, subuid, subgid = drop_humans(mnt)
+    if "wheel" not in extras:
+        extras.append("wheel")
+    add_account(mnt, name, pw_hash, extras)
+    for leaf, pair in (("subuid", subuid), ("subgid", subgid)):
+        path = mnt / "etc" / leaf
+        rows = [line for line in (lines_of(path) or []) if not line.startswith(name + ":")]
+        rows.append("%s:%s:%s" % (name, pair[0], pair[1]))
+        write_lines(path, rows, 0o644)
+    rewrite_sudoers(mnt, names, name)
+    set_lightdm(mnt, None)
+    print("installed account %s" % name)
+
+
+def main(argv):
+    if len(argv) < 2:
+        die("usage: folio-accounts running-disks | scrub-disc ROOT HASH | install-user ROOT NAME HASH")
+    cmd = argv[1]
+    if cmd == "running-disks":
+        command_running()
+        return
+    if cmd == "scrub-disc" and len(argv) == 4:
+        command_scrub(mount_root(argv[2]), argv[3])
+        return
+    if cmd == "install-user" and len(argv) == 5:
+        command_install(mount_root(argv[2]), argv[3], argv[4])
+        return
+    die("usage: folio-accounts running-disks | scrub-disc ROOT HASH | install-user ROOT NAME HASH")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

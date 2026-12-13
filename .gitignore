@@ -1,0 +1,6 @@
+__pycache__/
+*.iso
+*.qcow2
+*.vdi
+*.vmdk
+*.img

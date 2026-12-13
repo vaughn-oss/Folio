@@ -14,6 +14,7 @@ install -m 755 "$src/folio" /usr/local/bin/folio
 install -m 755 "$src/folio-record" /usr/local/sbin/folio-record
 install -m 755 "$src/folio-iso" /usr/local/sbin/folio-iso
 install -m 755 "$src/folio-press" /usr/local/sbin/folio-press
+install -m 755 "$src/folio-accounts" /usr/local/sbin/folio-accounts
 install -m 755 "$src/folio-look" /usr/local/bin/folio-look
 install -m 755 "$src/folio-install.sh" /usr/local/sbin/folio-install.sh
 install -m 644 "$src/folio-book.c" /usr/local/src/folio/folio-book.c
@@ -21,11 +22,12 @@ install -m 644 "$src/wallpaper.png" /usr/share/folio/wallpaper.png
 install -m 644 "$src/panel.png" /usr/share/folio/panel.png
 install -m 644 "$src/icon.png" /usr/share/folio/icon.png
 install -m 644 "$src/COLOPHON" /usr/share/folio/COLOPHON
-for f in folio folio-record folio-iso folio-press folio-look folio-install.sh folio-book.c; do
+for f in folio folio-record folio-iso folio-press folio-accounts folio-look folio-install.sh folio-book.c; do
   install -m 644 "$src/$f" "/usr/local/src/folio/$f"
 done
 chmod 755 /usr/local/src/folio/folio /usr/local/src/folio/folio-record \
   /usr/local/src/folio/folio-iso /usr/local/src/folio/folio-press \
+  /usr/local/src/folio/folio-accounts \
   /usr/local/src/folio/folio-look /usr/local/src/folio/folio-install.sh
 
 if [ ! -f /etc/os-release.lfs ]; then
@@ -218,8 +220,8 @@ seed "This manuscript is Folio" "Folio is an edition of Linux From Scratch 13.1-
 seed "Programs stay in the sealed volume" "Programs from /arch are pressed into the Xfce menu. Their libraries stay in /arch and are not mixed into this root."
 seed "Flatpak starts after pivot_root" "The kernel refuses a user namespace while a process is chrooted, and bubblewrap 0.13 refuses a setuid copy. /arch/usr/bin/bwrap stays mode 755, and arch-run pivots into /arch before Flatpak starts."
 seed "The ledger is append-only" "folio log adds a page under /var/lib/folio/ledger. Installs made with arch-pacman and arch-flatpak are recorded after they succeed."
-seed "An edition can be pressed" "folio iso writes a bootable disc. The public edition leaves out /sources and package caches, and it does not carry this machine password. The disc signs in by itself. The published password is folio."
-seed "The book refuses the running disk" "folio-book is the graphical installer. A private press keeps the account. It will not press the disk it is running from."
+seed "An edition can be pressed" "folio iso writes a bootable disc. The public edition leaves out personal homes, /sources, and package caches, and it does not carry this machine's account. The disc signs in as live. The published password is folio."
+seed "The book refuses the running disk" "folio-book is the graphical installer. A disk press asks for a new account. It will not press the disk it is running from."
 
 if /usr/local/sbin/folio-iso --initrd; then
   echo INITRD_OK

@@ -1,0 +1,27 @@
+#!/bin/bash
+# Make Xfce the desk for this install. Safe to run again.
+set -euo pipefail
+session=/usr/share/xsessions/xfce.desktop
+if [ ! -f "$session" ]; then
+  echo "Xfce is not on this system yet. The session file is missing." >&2
+  exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  echo "xfce.install must be root" >&2
+  exit 1
+fi
+install -d -m 755 /etc/folio
+printf '%s\n' xfce > /etc/folio/desktop
+conf=/etc/lightdm/lightdm.conf
+if [ -f "$conf" ]; then
+  if grep -q '^autologin-session=' "$conf"; then
+    sed -i 's/^autologin-session=.*/autologin-session=xfce/' "$conf"
+  fi
+  if grep -q '^user-session=' "$conf"; then
+    sed -i 's/^user-session=.*/user-session=xfce/' "$conf"
+  elif grep -q '^\[Seat:\*\]' "$conf"; then
+    sed -i '/^\[Seat:\*\]/a user-session=xfce' "$conf"
+  fi
+fi
+echo "Xfce is the desk for this install."
+echo "Add another desk as /usr/share/folio/desktops/<name>.desk and /usr/lib/folio/desktops/<name>.install, then run: folio desktop install <name>"

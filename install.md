@@ -1,0 +1,75 @@
+---
+title: Install from the disc
+---
+
+Install from the disc
+
+Folio has been used only in a virtual machine. It is still under heavy development. Use it at your own risk.
+
+Booting this disc, and installing it onto another disk, have not been carried through. The steps below are what the installer is written to do. Erase and install deletes every file on the disk you choose.
+
+ What you are booting
+
+The public disc is UEFI only. Its volume name is `FOLIOISO`. The boot menu entry is **Folio**.
+
+The disc signs in by itself as **vaan**. The published password is **folio**. Root has no password on the public disc.
+
+The public disc leaves out the build sources, the package caches, and the password of the machine that pressed it. A disc is a snapshot. Changes made on the manuscript after the press are not on that disc.
+
+While the disc is running, treat it as a place to look and to press from. If the live system cannot keep writes, the disc itself stays unchanged. A copy that keeps your work is a disk you install onto.
+
+The disc file is the release named `folio.iso`. It is not in the git history. On the development machine the pressed file is about 12 GB.
+
+ Try it in a virtual machine
+
+This is the only setting Folio has been used in.
+
+1. Create a virtual machine with UEFI firmware. Legacy BIOS will not start this disc.
+2. Give it memory and a processor you can spare. The development machine used 8 GB of RAM and several processors.
+3. Attach `folio.iso` as the optical disc.
+4. Add a second, empty virtual disk, larger than the disc. The installer needs room for the system, a 512 MiB boot area, and 2 GiB of swap.
+5. Boot the disc.
+
+The desktop opens as vaan. Xfce is the desk.
+
+## Install onto the empty disk
+
+Open the book. From a terminal that is `folio book`. From the menu it is the Folio application.
+
+Choose **Press a disk**.
+
+**Format this disk for me** is already on. Leave it on. The button reads **Erase and install**.
+
+Pick the empty disk. The disk this system is running from is listed and refused. If that is the only disk, the button stays grey. Attach another disk and open the list again.
+
+Read the confirmation. It names the disk and the layout:
+
+- a boot area, so the computer can start
+- swap
+- the rest of the disk for Folio
+
+**Erase and install** deletes that disk. **Go back** leaves it alone.
+
+The press then asks for the account password. On the public disc that password is `folio`. It authorizes the press once. It is not written into the ledger.
+
+When the press finishes, the empty disk holds:
+
+| Part | Size | Label | Use |
+| --- | --- | --- | --- |
+| First | 512 MiB | FOLIOEFI | EFI boot area |
+| Second | 2 GiB | FOLIOSWAP | swap |
+| The rest | whatever remains | FOLIO | the system |
+
+The copy keeps the account that was on the disc. The public disc did not carry the build sources or the package caches, so those are not on the installed disk either. Xfce is set as the desk. Shut down, detach the disc, and boot the new disk with UEFI.
+
+## If you turn formatting off
+
+Turn **Format this disk for me** off only when you mean to type the device name yourself. The button changes to **Press**. You must type the device name exactly, such as `/dev/sdb`. A mismatch stops the press. The running disk is still refused.
+
+## What not to do
+
+Do not choose a disk that has files you need. The press formats the whole disk.
+
+Do not expect the disc you booted to become the installed system. Folio will not press the disk it is running from.
+
+Do not treat a successful look around the live desktop as a finished install. That path has not been completed, even in the virtual machine.

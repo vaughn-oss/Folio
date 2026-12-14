@@ -18,7 +18,7 @@ The running system is the manuscript. Folio is not a theme laid over another dis
 
 A ledger sits at `/var/lib/folio/ledger`. Each recorded change is a numbered page. Pages are added. They are not rewritten. `folio log` adds a page. Installs made through the sealed volume are recorded after they succeed.
 
-Programs whose libraries must not mix into the manuscript live on a sealed volume, `/arch`. Pacman and Flatpak install there. Those programs are pressed into the Xfce menu. `/arch/usr/bin` is not placed on the manuscript `PATH`.
+New programs are compiled from source onto `/usr` with `folio build`. The archive stays in `/sources`, which a public press leaves out. Flatpak stays for large applications. Programs already installed on the sealed volume `/arch` stay there, and their libraries are not mixed into the manuscript. `/arch/usr/bin` is not placed on the manuscript `PATH`.
 
 The book is the desktop application. It shows the ledger. It can also press the manuscript onto another disk. That press asks for a new account. The account on the machine doing the press is not copied. It will not press the disk it is running from. With Format this disk for me left on, the button reads Erase and install. Folio then creates a boot area, swap, and the system. Turning that off asks you to type the device name, and the name must match.
 
@@ -28,7 +28,7 @@ A user session lists Folio and the account. Root keeps the machine name.
 
 The page is paper `#f4efe4`, the type is ink `#1a1612`, and the rule is vermilion `#d1432a`.
 
-The disc is a release file named `folio.iso`. It is not stored in the git history. A pressed disc is a snapshot of the manuscript at the time it was pressed. The public disc does not include the account from the machine that pressed it. It signs in as live. The published password is folio. Firmware Secure Boot has to be off. The EFI boot file is not signed for firmware keys.
+The disc is a file named `folio.iso`. It is not in this repository, and it is not a GitHub release. The image has not had a security review. [Install from the disc](install.md) is the short way to check a folder you were given and boot it. A pressed disc is a snapshot of the manuscript at the time it was pressed. It signs in as live. The published password is folio. Firmware Secure Boot has to be off.
 
 ## License
 

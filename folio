@@ -11,6 +11,7 @@ Folio is the manuscript of this system.
   folio                 list the ledger
   folio show <n>        print one entry
   folio log <title>     record a change (body on stdin, or the next argument)
+  folio build <file>    compile a source tarball into /usr
   folio export [file]   pack the ledger into a tar archive
   folio iso [--yes]     plan a bootable ISO; --yes presses it
   folio book            open the ledger and the installer
@@ -66,6 +67,9 @@ case "$cmd" in
       exec "$RECORD" "$title" "$body"
     fi
     exec sudo -n "$RECORD" "$title" "$body"
+    ;;
+  build)
+    exec /usr/local/sbin/folio-build "$@"
     ;;
   export)
     out=${1:-/var/lib/folio/folio-ledger.tar}

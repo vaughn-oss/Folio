@@ -1,0 +1,133 @@
+#!/bin/bash
+# Compile one source tarball onto the manuscript. Root only.
+# The tarball stays in /sources. Nothing is installed into /arch.
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+if [ "$(id -u)" -ne 0 ]; then
+  exec sudo /usr/local/sbin/folio-build "$@"
+fi
+
+usage() {
+  cat <<'EOF'
+folio build <url-or-file>
+
+Compile a source tarball with this system's toolchain and install it into /usr.
+Give an https URL or an absolute path to a tarball. The archive stays in /sources.
+A public press leaves /sources out. Flatpak is unchanged.
+EOF
+}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+  usage
+  exit 0
+fi
+
+src_arg=${1:?$(usage >&2)}
+if [ "$#" -ne 1 ]; then
+  usage >&2
+  exit 1
+fi
+
+install -d -m 755 /sources
+case "$src_arg" in
+  https://*|http://*)
+    base=$(basename "${src_arg%%\?*}")
+    case "$base" in
+      *[!A-Za-z0-9._+-]*) echo "Refused archive name: $base" >&2; exit 1 ;;
+      *.tar|*.tar.gz|*.tgz|*.tar.xz|*.tar.bz2|*.tar.lz|*.tar.zst) ;;
+      *) echo "The URL must name a tar archive." >&2; exit 1 ;;
+    esac
+    file=/sources/"$base"
+    wget -O "$file.partial" "$src_arg"
+    mv "$file.partial" "$file"
+    ;;
+  /*)
+    [ -f "$src_arg" ] || { echo "No such file: $src_arg" >&2; exit 1; }
+    file=$(readlink -f "$src_arg")
+    case "$file" in
+      /sources/*) ;;
+      *)
+        base=$(basename "$file")
+        install -m 644 "$file" "/sources/$base"
+        file=/sources/"$base"
+        ;;
+    esac
+    ;;
+  *)
+    echo "Give an https URL or an absolute path." >&2
+    exit 1
+    ;;
+esac
+
+top=$(python3 - "$file" << 'PY'
+import sys, tarfile
+path = sys.argv[1]
+try:
+    tf = tarfile.open(path)
+except tarfile.TarError as exc:
+    sys.exit("Not a tar archive: %s" % exc)
+names = tf.getnames()
+tf.close()
+if not names:
+    sys.exit("The archive is empty.")
+top = names[0].split("/", 1)[0]
+if not top or top in (".", ".."):
+    sys.exit("Refused archive root.")
+for name in names:
+    if name.startswith("/") or name.startswith("../") or "/../" in name or name == "..":
+        sys.exit("Refused archive member: %s" % name)
+    head = name.split("/", 1)[0]
+    if head != top:
+        sys.exit("The archive has more than one top directory.")
+print(top)
+PY
+)
+
+dest=/sources/"$top"
+if [ ! -d "$dest" ]; then
+  tar -C /sources --no-same-owner -xf "$file"
+fi
+[ -d "$dest" ] || { echo "The archive did not unpack to $dest" >&2; exit 1; }
+
+jobs=$(nproc 2>/dev/null || echo 1)
+log=/sources/"$top".log
+cd "$dest"
+
+build() {
+  if [ -f meson.build ]; then
+    command -v meson >/dev/null 2>&1 || {
+      echo "This source needs meson. Build meson first." >&2
+      exit 1
+    }
+    meson setup build --prefix=/usr --sysconfdir=/etc --libdir=/usr/lib
+    meson compile -C build
+    meson install -C build
+  elif [ -f CMakeLists.txt ]; then
+    command -v cmake >/dev/null 2>&1 || {
+      echo "This source needs cmake. Build cmake first." >&2
+      exit 1
+    }
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_SYSCONFDIR=/etc
+    cmake --build build -j "$jobs"
+    cmake --install build
+  elif [ -x ./configure ] || [ -f ./configure ]; then
+    ./configure --prefix=/usr --sysconfdir=/etc
+    make -j "$jobs"
+    make install
+  elif [ -f Makefile ] || [ -f makefile ]; then
+    make -j "$jobs"
+    make install prefix=/usr PREFIX=/usr
+  else
+    echo "No meson.build, CMakeLists.txt, configure, or Makefile in $dest" >&2
+    exit 1
+  fi
+}
+
+set -o pipefail
+build 2>&1 | tee "$log"
+
+/usr/local/sbin/folio-record "Built from source" \
+  "Installed $top from $file into /usr. The archive stays in /sources, which a public press leaves out."
+echo "BUILT $top"

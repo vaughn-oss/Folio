@@ -232,7 +232,7 @@ if [ "$disk_bytes" -lt "$need" ]; then
   exit 1
 fi
 
-mnt=/var/lib/folio/press-mnt
+mnt=/run/folio-press-mnt
 cleanup() {
   if grep -q " $mnt/boot/efi " /proc/mounts 2>/dev/null; then
     umount "$mnt/boot/efi" || umount -l "$mnt/boot/efi" || true
@@ -368,6 +368,8 @@ fi
 sync
 cleanup
 trap - ERR
-/usr/local/sbin/folio-record "Pressed onto $dev" \
-  "A copy was pressed onto $dev for the account $user. Personal accounts from this machine were not kept. Sources stay on this private copy. It is not the public edition."
+if ! /usr/local/sbin/folio-record "Pressed onto $dev" \
+  "A copy was pressed onto $dev for the account $user. Personal accounts from this machine were not kept. Sources stay on this private copy. It is not the public edition."; then
+  echo "The disk was pressed. The ledger on this live disc could not be updated."
+fi
 echo "PRESSED $dev"

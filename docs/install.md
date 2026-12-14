@@ -8,6 +8,25 @@ Folio has been used only in a virtual machine. It is still under heavy developme
 
 Booting this disc, and installing it onto another disk, have not been carried through. The steps below are what the installer is written to do. Erase and install deletes every file on the disk you choose.
 
+## Get the disc
+
+The disc is not in this repository. Do not add `folio.iso` here, and do not attach it to a GitHub release. The image has not had a security review.
+
+Someone who pressed a disc gives you a folder. The folder holds three files: `folio.iso` (about 12 GB), `SHA256SUMS`, and a short card. Copy that folder onto the machine where you will try it. In the folder, run:
+
+```
+sha256sum -c SHA256SUMS
+```
+
+It must print `folio.iso: OK` before you boot it.
+
+1. Create a virtual machine with UEFI firmware. Turn Secure Boot off. Legacy BIOS will not start this disc.
+2. Attach `folio.iso` as the optical disc.
+3. Add an empty second disk, larger than the disc. The installer needs room for the system, a 512 MiB boot area, and 2 GiB of swap.
+4. Boot. The desktop opens as live. The password is folio.
+
+The rest of this page is what to do after the desktop is open.
+
  What you are booting
 
 The public disc is UEFI only. Its volume name is `FOLIOISO`. The boot menu entry is **Folio**.
@@ -20,19 +39,9 @@ The public disc leaves out personal home directories, the build sources, the pac
 
 While the disc is running, treat it as a place to look and to press from. If the live system cannot keep writes, the disc itself stays unchanged. A copy that keeps your work is a disk you install onto.
 
-The disc file is the release named `folio.iso`. It is not in the git history. On the development machine the pressed file is about 12 GB.
+The file you checked is a snapshot. Changes made after it was pressed are not on it.
 
- Try it in a virtual machine
-
-This is the only setting Folio has been used in.
-
-1. Create a virtual machine with UEFI firmware. Legacy BIOS will not start this disc.
-2. Give it memory and a processor you can spare. The development machine used 8 GB of RAM and several processors.
-3. Attach `folio.iso` as the optical disc.
-4. Add a second, empty virtual disk, larger than the disc. The installer needs room for the system, a 512 MiB boot area, and 2 GiB of swap.
-5. Boot the disc.
-
-The desktop opens as live. Xfce is the desk.
+The development machine used 8 GB of RAM and several processors. Xfce is the desk. This virtual machine is the only setting Folio has been used in.
 
 ## Install onto the empty disk
 

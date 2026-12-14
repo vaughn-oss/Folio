@@ -185,6 +185,15 @@ build_initrd() {
   if command -v insmod >/dev/null 2>&1; then
     copy_bin "$(command -v insmod)"
   fi
+  # The kernel opens this exact path. A relative symlink whose middle hop
+  # was not copied leaves /init unable to start.
+  if [ -e /lib64/ld-linux-x86-64.so.2 ]; then
+    mkdir -p "$ird/lib64"
+    cp -a "$(readlink -f /lib64/ld-linux-x86-64.so.2)" "$ird/lib64/ld-linux-x86-64.so.2"
+  fi
+  if [ -L /lib ] && [ ! -e "$ird/lib" ]; then
+    cp -a /lib "$ird/lib"
+  fi
   mkdir -p "$ird/etc"
   [ -f /etc/ld.so.cache ] && cp -a /etc/ld.so.cache "$ird/etc/"
   [ -f /etc/ld.so.conf ] && cp -a /etc/ld.so.conf "$ird/etc/"
@@ -249,6 +258,9 @@ else
     mkdir -p "/newroot/$d"
     mount -t tmpfs tmpfs "/newroot/$d" || true
   done
+  if [ -d /newroot/var/lib/lightdm ]; then
+    mount -t tmpfs tmpfs /newroot/var/lib/lightdm || true
+  fi
 fi
 mkdir -p /newroot/.folio/cd /newroot/.folio/lower /newroot/.folio/upper
 mount --move /mnt/cd /newroot/.folio/cd || say "could not keep the disc"
@@ -443,7 +455,7 @@ cat > "$work/iso/boot/grub/grub.cfg" << 'EOF'
 set timeout=8
 set default=0
 menuentry "Folio" {
-  linux /boot/vmlinuz console=tty0
+  linux /boot/vmlinuz console=tty0 systemd.gpt_auto=0
   initrd /boot/initrd.img
 }
 EOF
@@ -527,6 +539,12 @@ ssh = root / "etc/ssh"
 if ssh.is_dir():
     for key in ssh.glob("ssh_host_*"):
         key.unlink()
+fstab = root / "etc/fstab"
+fstab.write_text(
+    "# Folio live disc.\n"
+    "# The startup program already mounted the root.\n"
+    "# Disks from the machine that pressed this disc are not used here.\n"
+)
 (root / "etc/folio-edition.txt").write_text(
     "Folio 13.1 manuscript edition\n\n"
     "This disc is a pressed copy. It is not the machine it was pressed from.\n"
@@ -542,7 +560,7 @@ gdir=/usr/lib/grub/x86_64-efi
 [ -d "$gdir" ] || gdir=/arch/usr/lib/grub/x86_64-efi
 run_grub_mkimage -O x86_64-efi -d "$gdir" -o "$work/BOOTX64.EFI" -p /boot/grub \
   part_gpt part_msdos fat iso9660 normal configfile linux \
-  search search_label search_fs_file all_video gfxterm echo reboot
+  search search_label search_fs_file all_video gfxterm echo reboot bli
 efi=$work/iso/boot/efi.img
 echo "Writing the EFI system partition"
 python3 - "$efi" "$work/BOOTX64.EFI" << 'PY'

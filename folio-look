@@ -6,6 +6,12 @@ panel=/usr/share/folio/panel.png
 [ -f "$img" ] || { echo "missing wallpaper" >&2; exit 1; }
 
 mapfile -t props < <(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep '/last-image$' || true)
+if command -v xrandr >/dev/null 2>&1; then
+  while read -r out; do
+    [ -n "$out" ] || continue
+    props+=("/backdrop/screen0/monitor${out}/workspace0/last-image")
+  done < <(xrandr | awk '/ connected/{print $1}')
+fi
 if [ "${#props[@]}" -eq 0 ]; then
   props=(
     /backdrop/screen0/monitor0/workspace0/last-image

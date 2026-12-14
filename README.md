@@ -14,7 +14,7 @@ The running system is the manuscript. Folio is not a theme laid over another dis
 
 A ledger sits at `/var/lib/folio/ledger`. Each recorded change is a numbered page. Pages are added. They are not rewritten. `folio log` adds a page. Installs made through the sealed volume are recorded after they succeed.
 
-Programs whose libraries must not mix into the manuscript live on a sealed volume, `/arch`. Pacman and Flatpak install there. Those programs are pressed into the Xfce menu. `/arch/usr/bin` is not placed on the manuscript `PATH`.
+New programs are compiled from source onto `/usr` with `folio build`. The archive stays in `/sources`, which a public press leaves out. Flatpak stays for large applications. Programs already installed on the sealed volume `/arch` stay there, and their libraries are not mixed into the manuscript. `/arch/usr/bin` is not placed on the manuscript `PATH`.
 
 The book is the desktop application. It shows the ledger. It can also press the manuscript onto another disk. That press asks for a new account. The account on the machine doing the press is not copied. It will not press the disk it is running from. With **Format this disk for me** left on, the button reads **Erase and install**. Folio then creates a boot area, swap, and the system. Turning that off asks you to type the device name, and the name must match.
 
@@ -26,9 +26,9 @@ The page is paper `#f4efe4`, the type is ink `#1a1612`, and the rule is vermilio
 
 ## This repository
 
-This tree is the press: the ledger, the book, the disc, and the disk installer. The manuscript itself is not in git. A public disc is a release file named `folio.iso`. It is not stored in the history.
+This tree is the press: the ledger, the book, and the disk installer. The manuscript is not here. The disc image is not here either, and it must not be added to a release. The image has not had a security review. [Install from the disc](docs/install.md) is what to do when someone gives you the file.
 
-On the development machine the disc was pressed in the virtual machine. That file is a snapshot from press time. Later changes to the manuscript are not on a disc until it is pressed again.
+A disc is a snapshot from the moment it was pressed. Later changes to the manuscript are not on that file until it is pressed again.
 
 ## GitHub Pages
 

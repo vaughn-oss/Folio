@@ -1,0 +1,87 @@
+#!/bin/bash
+# Put the boot kernel on an installed Folio disk and point root at that disk.
+set -euo pipefail
+export PATH="/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "folio-fix-root must be root" >&2
+  exit 1
+fi
+
+src=/boot/vmlinuz-lfs-13.1
+if [ ! -f "$src" ]; then
+  src=/boot/vmlinuz
+fi
+if [ ! -f "$src" ]; then
+  echo "No kernel to copy." >&2
+  exit 1
+fi
+
+root_src=$(findmnt -n -o SOURCE / || true)
+targets=()
+while IFS= read -r dev; do
+  [ -n "$dev" ] || continue
+  [ -b "$dev" ] || continue
+  case "$dev" in
+    /dev/loop*|/dev/sr*|/dev/fd*) continue ;;
+  esac
+  if [ -n "$root_src" ] && [ "$dev" = "$root_src" ]; then
+    continue
+  fi
+  targets+=("$dev")
+done < <(blkid -t LABEL=FOLIO -o device)
+
+if [ "${#targets[@]}" -ne 1 ]; then
+  echo "Expected one installed Folio disk, found: ${targets[*]:-none}" >&2
+  exit 1
+fi
+dev=${targets[0]}
+node=$(basename "$(readlink -f "$dev")")
+case "$node" in
+  nvme*p*) disk=${node%%p[0-9]*} ;;
+  *[0-9]) disk=${node%%[0-9]*} ;;
+  *) disk=$node ;;
+esac
+if [ -r "/sys/block/$disk/device/model" ]; then
+  model=$(tr -d ' \0' < "/sys/block/$disk/device/model")
+  if printf '%s' "$model" | grep -q Cruzer; then
+    echo "Refused: $dev is this manuscript." >&2
+    exit 1
+  fi
+fi
+
+part=$(blkid -s PARTUUID -o value "$dev")
+if [ -z "$part" ]; then
+  echo "No partition id on $dev" >&2
+  exit 1
+fi
+
+mnt=$(mktemp -d /run/folio-fix-XXXX)
+cleanup() {
+  if findmnt -n "$mnt" >/dev/null 2>&1; then
+    umount "$mnt" || umount -l "$mnt" || true
+  fi
+  rmdir "$mnt" 2>/dev/null || true
+}
+trap cleanup EXIT
+mount "$dev" "$mnt"
+install -m 644 "$src" "$mnt/boot/vmlinuz-lfs-13.1"
+if [ -f "$mnt/boot/grub/grub.cfg" ]; then
+  python3 - "$mnt/boot/grub/grub.cfg" "$part" << 'PY'
+import re, sys
+path, part = sys.argv[1], sys.argv[2]
+text = open(path).read()
+new, n = re.subn(r"root=PARTUUID=\S*", "root=PARTUUID=" + part, text)
+if n == 0:
+    new, n = re.subn(r"(linux \S+)", r"\1 root=PARTUUID=" + part, text, count=1)
+open(path, "w").write(new)
+print("grub", n)
+PY
+fi
+rm -f "$mnt/etc/modules-load.d/nvme.conf"
+rm -f \
+  "$mnt/lib/modules/7.1.8/kernel/drivers/nvme/host/nvme.ko" \
+  "$mnt/lib/modules/7.1.8/kernel/drivers/nvme/host/nvme-core.ko" \
+  "$mnt/lib/modules/7.1.8/kernel/drivers/pci/controller/vmd.ko"
+sync
+echo "FIXED $dev root=PARTUUID=$part"

@@ -2,6 +2,10 @@
 title: Folio
 ---
 
+<p align="center">
+  <img src="images/folio-mark.jpg" alt="Folio" width="240">
+</p>
+
  Folio
 
 Folio has been used only in a virtual machine. It is still under heavy development. Use it at your own risk.
